@@ -19,32 +19,32 @@ A self-hosted, open-source Network Video Recorder (NVR / VMS) web application, p
 ## Installing on Portainer
 
 ### Method 1: Deploy from Git Repository (Recommended)
-1. Push the `qvr-surveillance` folder to your GitHub / GitLab / Gitea repository.
+1. Push the `lquid8-surveillance` folder to your GitHub / GitLab / Gitea repository.
 2. Open **Portainer** → **Stacks** → **+ Add stack**.
-3. Give it a name (e.g. `qvr-surveillance`) and choose **Repository**.
+3. Give it a name (e.g. `lquid8-surveillance`) and choose **Repository**.
 4. Enter your repository URL and set **Compose path** to `portainer-stack.yml`.
 5. *(Optional)* To save recordings to a specific folder on your server/NAS, change the volume mount in `portainer-stack.yml`:
    ```yaml
    volumes:
-     - qvr_config:/config
+     - lquid8_config:/config
      - /path/on/your/nas/Recordings:/recordings
    ```
 6. Click **Deploy the stack**.
 7. Open `http://<YOUR-SERVER-IP>:8080` in your browser and complete the **First-Time Setup**.
 
 ### Method 2: Build Locally & Deploy via Portainer Web Editor
-1. Copy the `qvr-surveillance` folder to your Docker host and build the image:
+1. Copy the `lquid8-surveillance` folder to your Docker host and build the image:
    ```bash
-   cd qvr-surveillance
-   docker build -t qvr-surveillance:latest .
+   cd lquid8-surveillance
+   docker build -t lquid8-surveillance:latest .
    ```
 2. Open **Portainer** → **Stacks** → **+ Add stack** → **Web editor**.
 3. Paste the following stack YAML (adjust `/path/to/your/recordings` to your desired folder):
    ```yaml
    services:
-     qvr-surveillance:
-       image: qvr-surveillance:latest
-       container_name: qvr-surveillance
+     lquid8-surveillance:
+       image: lquid8-surveillance:latest
+       container_name: lquid8-surveillance
        restart: unless-stopped
        network_mode: host
        environment:
@@ -53,11 +53,11 @@ A self-hosted, open-source Network Video Recorder (NVR / VMS) web application, p
          - CONFIG_DIR=/config
          - RECORDINGS_DIR=/recordings
        volumes:
-         - qvr_config:/config
+         - lquid8_config:/config
          - /path/to/your/recordings:/recordings
 
    volumes:
-     qvr_config:
+     lquid8_config:
    ```
 4. Click **Deploy the stack** and open `http://<YOUR-SERVER-IP>:8080`.
 
