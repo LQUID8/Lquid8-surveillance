@@ -1,0 +1,44 @@
+# ==============================================================================
+# LQUID8 Surveillance - Portainer Stack Deployment File
+# ==============================================================================
+# How to deploy in Portainer:
+#   Option A (Git Repository - Recommended):
+#     1. Push this folder to a Git repo (GitHub/GitLab/Gitea).
+#     2. In Portainer -> Stacks -> + Add stack -> Repository.
+#     3. Enter your repo URL and set Compose path to: portainer-stack.yml
+#     4. Edit the /recordings volume path below to your preferred host/NAS folder.
+#     5. Click "Deploy the stack" and open http://<YOUR-SERVER-IP>:8080
+#
+#   Option B (Pre-built Image / Local Build):
+#     Run `docker build -t qvr-surveillance:latest .` on your Docker host,
+#     then paste this YAML into Portainer -> Stacks -> Web editor (replace
+#     `build: .` with `image: qvr-surveillance:latest`).
+# ==============================================================================
+
+services:
+  qvr-surveillance:
+    build: .
+    image: qvr-surveillance:latest
+    container_name: qvr-surveillance
+    restart: unless-stopped
+    # Recommended: host network enables ONVIF auto-discovery & LAN camera scanning
+    network_mode: host
+    # If your Portainer host requires bridge mode instead of host mode,
+    # comment out `network_mode: host` and uncomment `ports`:
+    # ports:
+    #   - "8080:8080"
+    environment:
+      - PORT=8080
+      - TZ=UTC
+      - CONFIG_DIR=/config
+      - RECORDINGS_DIR=/recordings
+    volumes:
+      # App settings, user accounts, and camera configurations
+      - qvr_config:/config
+      # Recordings storage folder - change left side to your preferred folder
+      # e.g. /mnt/hdd/recordings:/recordings or /share/Surveillance:/recordings
+      - qvr_recordings:/recordings
+
+volumes:
+  qvr_config:
+  qvr_recordings:

@@ -1,0 +1,20 @@
+{
+  "name": "qvr-surveillance",
+  "version": "1.0.0",
+  "description": "Self-hosted LQUID8 Surveillance NVR/VMS for Docker & Portainer with ONVIF discovery, live view PTZ control, <=15m segmented recording, and automatic retention cleanup.",
+  "main": "server/index.js",
+  "scripts": {
+    "start": "node server/index.js"
+  },
+  "dependencies": {
+    "bcryptjs": "^2.4.3",
+    "cookie-parser": "^1.4.6",
+    "express": "^4.19.2",
+    "hls.js": "^1.5.17",
+    "jsonwebtoken": "^9.0.2",
+    "uuid": "^10.0.0"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

@@ -1,0 +1,29 @@
+services:
+  qvr-surveillance:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: qvr-surveillance
+    restart: unless-stopped
+    # Host networking allows automatic ONVIF UDP multicast discovery (239.255.255.250:3702)
+    # and local subnet camera scanning on your LAN.
+    # If you prefer bridge mode (e.g. Docker Desktop), comment out network_mode
+    # and uncomment the ports section below.
+    network_mode: host
+    # ports:
+    #   - "8080:8080"
+    environment:
+      - PORT=8080
+      - TZ=Pacific/Auckland
+      - CONFIG_DIR=/config
+      - RECORDINGS_DIR=/recordings
+    volumes:
+      # Persistent app config, users, camera list, and settings
+      - qvr_config:/config
+      # Change the left side to ANY host/NAS folder where you want recordings saved!
+      # Example on Linux/NAS: /mnt/surveillance/recordings:/recordings
+      # Example on QNAP:      /share/Recordings:/recordings
+      - ./recordings:/recordings
+
+volumes:
+  qvr_config:

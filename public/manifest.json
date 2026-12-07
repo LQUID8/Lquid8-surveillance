@@ -1,0 +1,9 @@
+{
+  "name": "LQUID8 Surveillance",
+  "short_name": "LQUID8",
+  "description": "Self-hosted LQUID8 Surveillance Network Video Recorder",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0b111b",
+  "theme_color": "#0ea5e9"
+}
