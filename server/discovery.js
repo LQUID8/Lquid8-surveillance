@@ -54,16 +54,6 @@ function extractXmlTag(xml, tagName) {
   return m ? m[1].trim() : '';
 }
 
-function extractAllXmlTags(xml, tagName) {
-  const re = new RegExp(`<(?:[\\w-]+:)?${tagName}[^>]*>([\\s\\S]*?)<\\/(?:[\\w-]+:)?${tagName}>`, 'gi');
-  const results = [];
-  let m;
-  while ((m = re.exec(xml)) !== null) {
-    results.push(m[1].trim());
-  }
-  return results;
-}
-
 function inferBrandFromText(text) {
   const t = String(text || '').toLowerCase();
   if (t.includes('hikvision') || t.includes('hilook') || t.includes('annke')) return 'hikvision';
@@ -139,7 +129,6 @@ function discoverOnvif(timeoutMs = 3500) {
         socket.setBroadcast(true);
         const probe = Buffer.from(buildWsDiscoveryProbe());
         socket.send(probe, 0, probe.length, ONVIF_MULTICAST_PORT, ONVIF_MULTICAST_ADDR);
-        // Send a second probe after 500ms for reliability on Wi-Fi/VLANs
         setTimeout(() => {
           try {
             socket.send(probe, 0, probe.length, ONVIF_MULTICAST_PORT, ONVIF_MULTICAST_ADDR);
@@ -186,7 +175,6 @@ async function scanSubnet(subnetInput) {
     return [];
   }
 
-  const cameraPorts = [554, 8554, 8000, 2020, 8899, 37777, 80, 8080];
   const ips = [];
   for (let i = 1; i <= 254; i++) {
     ips.push(`${prefix}.${i}`);
@@ -199,13 +187,11 @@ async function scanSubnet(subnetInput) {
   async function worker() {
     while (idx < ips.length) {
       const ip = ips[idx++];
-      // Quick check RTSP & primary camera ports first
       const primaryPorts = [554, 8554, 2020, 8899, 37777, 8000];
       const checks = await Promise.all(primaryPorts.map((p) => checkPort(ip, p, 350)));
       const openPorts = primaryPorts.filter((_, i) => checks[i]);
 
       if (openPorts.length > 0) {
-        // Also check HTTP 80/8080 for ONVIF/Web UI
         const httpChecks = await Promise.all([80, 8080].map((p) => checkPort(ip, p, 300)));
         if (httpChecks[0]) openPorts.push(80);
         if (httpChecks[1]) openPorts.push(8080);
@@ -278,10 +264,6 @@ async function scanNetwork({ subnet, includeSubnetScan = true } = {}) {
     return 0;
   });
 }
-
-// ============================================================================
-// ONVIF SOAP Client (WS-Security PasswordDigest for GetStreamUri & PTZ)
-// ============================================================================
 
 function buildWsseHeader(username, password) {
   if (!username) return '';
@@ -367,7 +349,6 @@ function injectCredentialsIntoUrl(streamUrl, username, password) {
 async function probeOnvifDevice({ ip, onvifPort = 80, xaddr, username = '', password = '' }) {
   const deviceUrl = xaddr || `http://${ip}:${onvifPort}/onvif/device_service`;
 
-  // 1. Device Info
   let manufacturer = '';
   let model = '';
   try {
@@ -376,7 +357,6 @@ async function probeOnvifDevice({ ip, onvifPort = 80, xaddr, username = '', pass
     model = extractXmlTag(infoXml, 'Model');
   } catch {}
 
-  // 2. Capabilities -> Media & PTZ URLs
   let mediaUrl = deviceUrl.replace('/device_service', '/media_service');
   let ptzUrl = '';
   try {
@@ -394,12 +374,10 @@ async function probeOnvifDevice({ ip, onvifPort = 80, xaddr, username = '', pass
     if (pAddr) ptzUrl = pAddr;
   } catch {}
 
-  // 3. GetProfiles
   const profilesXml = await soapRequest(mediaUrl, '<trt:GetProfiles/>', username, password);
   const profileMatches = [...profilesXml.matchAll(/<(?:\w+:)?Profiles[^>]*token="([^"]+)"[^>]*>/gi)];
   const tokens = profileMatches.map((m) => m[1]);
 
-  // 4. GetStreamUri for Main and Sub profiles
   const streams = [];
   for (const token of tokens.slice(0, 2)) {
     try {
@@ -440,10 +418,14 @@ async function probeOnvifDevice({ ip, onvifPort = 80, xaddr, username = '', pass
   };
 }
 
-async function sendPtzCommand(camera, action, speed = 0.5) {
-  const ptzUrl = camera.onvifPtzUrl || (camera.onvifXAddr
+function getPtzEndpoint(camera) {
+  return camera.onvifPtzUrl || (camera.onvifXAddr
     ? camera.onvifXAddr.replace('/device_service', '/ptz_service')
     : `http://${camera.ip}:${camera.onvifPort || 80}/onvif/ptz_service`);
+}
+
+async function sendPtzCommand(camera, action, speed = 0.5) {
+  const ptzUrl = getPtzEndpoint(camera);
   const token = camera.onvifProfileToken || 'Profile_1';
   const spd = Math.max(0.1, Math.min(1.0, Number(speed) || 0.5));
 
@@ -506,9 +488,7 @@ async function sendPtzCommand(camera, action, speed = 0.5) {
 }
 
 async function gotoPtzPreset(camera, presetToken) {
-  const ptzUrl = camera.onvifPtzUrl || (camera.onvifXAddr
-    ? camera.onvifXAddr.replace('/device_service', '/ptz_service')
-    : `http://${camera.ip}:${camera.onvifPort || 80}/onvif/ptz_service`);
+  const ptzUrl = getPtzEndpoint(camera);
   const token = camera.onvifProfileToken || 'Profile_1';
 
   await soapRequest(
@@ -523,6 +503,61 @@ async function gotoPtzPreset(camera, presetToken) {
   return { ok: true, presetToken };
 }
 
+async function getPtzPresets(camera) {
+  const ptzUrl = getPtzEndpoint(camera);
+  const token = camera.onvifProfileToken || 'Profile_1';
+  const xml = await soapRequest(
+    ptzUrl,
+    `<tptz:GetPresets><tptz:ProfileToken>${escapeXml(token)}</tptz:ProfileToken></tptz:GetPresets>`,
+    camera.username,
+    camera.password
+  );
+  const presets = [];
+  const regex = /<(?:\w+:)?Preset\b([^>]*)>([\s\S]*?)<\/(?:\w+:)?Preset>/gi;
+  let m;
+  while ((m = regex.exec(xml)) !== null) {
+    const attrs = m[1] || '';
+    const inner = m[2] || '';
+    const tokMatch = attrs.match(/token="([^"]+)"/i);
+    const presetToken = tokMatch ? tokMatch[1] : '';
+    const name = extractXmlTag(inner, 'Name') || `Preset ${presetToken}`;
+    if (presetToken) presets.push({ token: presetToken, name });
+  }
+  return presets;
+}
+
+async function setPtzPreset(camera, presetName) {
+  const ptzUrl = getPtzEndpoint(camera);
+  const token = camera.onvifProfileToken || 'Profile_1';
+  const cleanName = String(presetName || 'Preset').trim().slice(0, 32);
+  const xml = await soapRequest(
+    ptzUrl,
+    `<tptz:SetPreset>
+      <tptz:ProfileToken>${escapeXml(token)}</tptz:ProfileToken>
+      <tptz:PresetName>${escapeXml(cleanName)}</tptz:PresetName>
+    </tptz:SetPreset>`,
+    camera.username,
+    camera.password
+  );
+  const presetToken = extractXmlTag(xml, 'PresetToken');
+  return { ok: true, token: presetToken, name: cleanName };
+}
+
+async function removePtzPreset(camera, presetToken) {
+  const ptzUrl = getPtzEndpoint(camera);
+  const token = camera.onvifProfileToken || 'Profile_1';
+  await soapRequest(
+    ptzUrl,
+    `<tptz:RemovePreset>
+      <tptz:ProfileToken>${escapeXml(token)}</tptz:ProfileToken>
+      <tptz:PresetToken>${escapeXml(presetToken)}</tptz:PresetToken>
+    </tptz:RemovePreset>`,
+    camera.username,
+    camera.password
+  );
+  return { ok: true, presetToken };
+}
+
 module.exports = {
   getLocalSubnets,
   discoverOnvif,
@@ -531,4 +566,7 @@ module.exports = {
   probeOnvifDevice,
   sendPtzCommand,
   gotoPtzPreset,
+  getPtzPresets,
+  setPtzPreset,
+  removePtzPreset,
 };

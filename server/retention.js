@@ -93,7 +93,6 @@ function scanAllRecordings() {
   const meta = store.getRecordingsMeta();
   const lockedMap = meta.locked || {};
 
-  // Map sanitized folder name -> camera object
   const folderToCam = new Map();
   for (const cam of cameras) {
     const folder = store.sanitizeFolderName(cam.saveSubdir || cam.name || cam.id);
@@ -117,7 +116,7 @@ function scanAllRecordings() {
     }
 
     for (const sub of subEntries) {
-      if (sub.name === 'snapshots') continue;
+      if (sub.name === 'snapshots' || sub.name === 'events') continue;
       if (sub.isDirectory()) {
         const dateFolder = sub.name;
         const datePath = path.join(camPath, dateFolder);
@@ -140,9 +139,8 @@ function scanAllRecordings() {
           } catch {
             continue;
           }
-          if (st.size < 1024) continue; // skip empty/initializing files
+          if (st.size < 1024) continue;
 
-          // Parse timestamp from YYYY-MM-DD_HH-MM-SS.mp4 if available
           let startTime = st.birthtimeMs || st.mtimeMs;
           const m = f.name.match(/^(\d{4}-\d{2}-\d{2})_(\d{2})-(\d{2})-(\d{2})/);
           if (m) {
@@ -204,7 +202,6 @@ function deleteRecording(relPath) {
     delete meta.locked[relPath];
     store.saveRecordingsMeta(meta);
   }
-  // Remove parent date folder if empty
   try {
     const parent = path.dirname(fullPath);
     if (fs.readdirSync(parent).length === 0) fs.rmdirSync(parent);
@@ -221,7 +218,6 @@ function runRetentionCleanup() {
   let freedBytes = 0;
   const errors = [];
 
-  // 1. Delete clips older than X days (per-camera or global retentionDays)
   const remaining = [];
   for (const clip of clips) {
     if (clip.locked) {
@@ -242,11 +238,9 @@ function runRetentionCleanup() {
     }
   }
 
-  // 2. Optional max storage cap (delete oldest unlocked clips if over maxStorageGb)
   if (settings.maxStorageGb > 0) {
     const maxBytes = settings.maxStorageGb * 1024 * 1024 * 1024;
     let totalBytes = remaining.reduce((sum, c) => sum + c.sizeBytes, 0);
-    // Sort oldest first
     const unlockedOldest = remaining
       .filter((c) => !c.locked)
       .sort((a, b) => a.endTime - b.endTime);
@@ -264,28 +258,34 @@ function runRetentionCleanup() {
     }
   }
 
-  // 3. Also clean up old snapshots older than global retentionDays
+  // Clean up old snapshots & motion event thumbnails
+  const cutoff = now - settings.retentionDays * 24 * 60 * 60 * 1000;
   if (fs.existsSync(rootDir)) {
-    const snapCutoff = now - settings.retentionDays * 24 * 60 * 60 * 1000;
     try {
       for (const camDir of fs.readdirSync(rootDir, { withFileTypes: true })) {
         if (!camDir.isDirectory()) continue;
-        const snapDir = path.join(rootDir, camDir.name, 'snapshots');
-        if (!fs.existsSync(snapDir)) continue;
-        for (const f of fs.readdirSync(snapDir)) {
-          const fp = path.join(snapDir, f);
-          try {
-            const st = fs.statSync(fp);
-            if (st.isFile() && st.mtimeMs < snapCutoff) {
-              fs.unlinkSync(fp);
-              deletedFiles++;
-              freedBytes += st.size;
-            }
-          } catch {}
+        for (const subName of ['snapshots', 'events']) {
+          const subDir = path.join(rootDir, camDir.name, subName);
+          if (!fs.existsSync(subDir)) continue;
+          for (const f of fs.readdirSync(subDir)) {
+            const fp = path.join(subDir, f);
+            try {
+              const st = fs.statSync(fp);
+              if (st.isFile() && st.mtimeMs < cutoff) {
+                fs.unlinkSync(fp);
+                deletedFiles++;
+                freedBytes += st.size;
+              }
+            } catch {}
+          }
         }
       }
     } catch {}
   }
+
+  // Prune expired entries from events.json
+  const events = store.getEvents().filter((e) => e.timestamp >= cutoff);
+  store.saveEvents(events);
 
   const summary = {
     timestamp: new Date().toISOString(),

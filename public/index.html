@@ -61,9 +61,8 @@
     </div>
   </div>
 
-  <!-- Main LQUID8 Application Shell -->
+  <!-- Main LQUID8 Surveillance Application Shell -->
   <div id="app-shell" class="app-shell hidden">
-    <!-- Top Header -->
     <header class="topbar">
       <div class="topbar-left">
         <div class="logo-badge sm">LQUID8</div>
@@ -86,7 +85,6 @@
     </header>
 
     <div class="app-body">
-      <!-- Desktop Sidebar -->
       <aside class="sidebar">
         <nav class="nav-list">
           <button class="nav-item active" data-tab="live">
@@ -118,14 +116,13 @@
         </div>
       </aside>
 
-      <!-- Main Content Area -->
       <main class="main-content">
-        <!-- TAB 1: LIVE VIEW (ALL CAMERAS + FULL CONTROL) -->
+        <!-- TAB 1: LIVE VIEW -->
         <section id="tab-live" class="tab-panel active">
           <div class="panel-header">
             <div>
               <h2>Live View &amp; Full Control</h2>
-              <p class="muted">Real-time multi-camera monitoring with PTZ, recording, snapshots &amp; stream controls</p>
+              <p class="muted">Single-connection restreaming with ONVIF PTZ presets, health stats, snapshots &amp; recording control</p>
             </div>
             <div class="toolbar">
               <div class="layout-switcher" role="group" aria-label="Grid layout">
@@ -135,7 +132,7 @@
                 <button class="btn btn-sm layout-btn hide-mobile" data-layout="4">4×4</button>
               </div>
               <select id="live-quality-global" class="select-sm" title="Stream Quality">
-                <option value="main">HD (Main)</option>
+                <option value="main">HD (Main - Shared)</option>
                 <option value="sub">Mobile (Sub)</option>
               </select>
               <button id="btn-live-refresh" class="btn btn-sm btn-secondary">↻ Reconnect All</button>
@@ -147,20 +144,20 @@
             <h3>No Cameras Connected Yet</h3>
             <p class="muted">Scan your local network for ONVIF / IP cameras or add a camera manually to start live viewing and recording.</p>
             <div class="empty-actions">
-              <button class="btn btn-primary" onclick="window.qvr.switchTab('scan')">📡 Scan Network</button>
-              <button class="btn btn-secondary" onclick="window.qvr.openCameraModal()">+ Add Camera</button>
+              <button class="btn btn-primary" onclick="window.lquid8.switchTab('scan')">📡 Scan Network</button>
+              <button class="btn btn-secondary" onclick="window.lquid8.openCameraModal()">+ Add Camera</button>
             </div>
           </div>
 
           <div id="live-grid" class="live-grid layout-2"></div>
         </section>
 
-        <!-- TAB 2: RECORDINGS & TIMELINE PLAYBACK -->
+        <!-- TAB 2: RECORDINGS, TIMELINE & MOTION EVENTS -->
         <section id="tab-recordings" class="tab-panel">
           <div class="panel-header">
             <div>
-              <h2>Recordings &amp; Timeline Playback</h2>
-              <p class="muted">Review segmented clips (≤ 15 min), scrub 24h timeline, lock important evidence, or download MP4</p>
+              <h2>Recordings, Timeline &amp; Motion Events</h2>
+              <p class="muted">Review segmented clips (≤ 15 min), jump to orange motion markers, lock evidence, or download MP4</p>
             </div>
             <div class="toolbar">
               <select id="rec-filter-cam" class="select-sm"></select>
@@ -174,7 +171,7 @@
               <div class="video-wrapper">
                 <video id="playback-video" controls playsinline preload="metadata"></video>
                 <div id="playback-placeholder" class="video-placeholder">
-                  Select a recording from the timeline or list to play
+                  Select a recording or motion event to play
                 </div>
               </div>
               <div class="player-controls-bar">
@@ -188,16 +185,22 @@
                   <button class="btn btn-xs speed-btn" data-speed="8">8×</button>
                 </div>
               </div>
-              <!-- 24h Visual Timeline -->
               <div class="timeline-box">
                 <div class="timeline-header">
-                  <span>24-Hour Recording Timeline</span>
+                  <span>24-Hour Timeline <span class="legend-dot blue"></span> Recording <span class="legend-dot orange"></span> Motion Event</span>
                   <span id="timeline-date-label" class="muted">--</span>
                 </div>
                 <div id="timeline-bar" class="timeline-bar"></div>
                 <div class="timeline-ticks">
                   <span>00:00</span><span>04:00</span><span>08:00</span><span>12:00</span><span>16:00</span><span>20:00</span><span>24:00</span>
                 </div>
+              </div>
+              <div class="events-strip-box">
+                <div class="timeline-header">
+                  <span>Recent Motion &amp; Health Events</span>
+                  <span id="events-count" class="muted">0 events</span>
+                </div>
+                <div id="events-strip" class="events-strip"></div>
               </div>
             </div>
 
@@ -219,8 +222,8 @@
               <p class="muted">Compatible with ONVIF, RTSP, RTMP, HTTP MJPEG, HLS &amp; 25+ camera brands</p>
             </div>
             <div class="toolbar">
-              <button class="btn btn-secondary" onclick="window.qvr.switchTab('scan')">📡 Scan Network</button>
-              <button class="btn btn-primary" onclick="window.qvr.openCameraModal()">+ Add Camera</button>
+              <button class="btn btn-secondary" onclick="window.lquid8.switchTab('scan')">📡 Scan Network</button>
+              <button class="btn btn-primary" onclick="window.lquid8.openCameraModal()">+ Add Camera</button>
             </div>
           </div>
           <div id="cameras-list" class="cameras-grid"></div>
@@ -254,17 +257,16 @@
           <div id="scan-results" class="scan-results"></div>
         </section>
 
-        <!-- TAB 5: SETTINGS, STORAGE DIR & RETENTION -->
+        <!-- TAB 5: SETTINGS, STORAGE, ALERTS & RETENTION -->
         <section id="tab-settings" class="tab-panel">
           <div class="panel-header">
             <div>
-              <h2>Settings, Storage &amp; Retention</h2>
-              <p class="muted">Configure recording save directory, ≤ 15 min clip length, automatic old-recording cleanup &amp; accounts</p>
+              <h2>Settings, Storage, Alerts &amp; Retention</h2>
+              <p class="muted">Configure recording save directory, ≤ 15 min clip length, auto-cleanup, notifications &amp; accounts</p>
             </div>
           </div>
 
           <div class="settings-grid">
-            <!-- Storage & Recording Settings -->
             <form id="settings-form" class="card">
               <h3>Storage &amp; Recording Policy</h3>
 
@@ -331,10 +333,51 @@
                 <span>Enable automatic scheduled cleanup of expired recordings</span>
               </label>
 
+              <hr class="divider" />
+              <h3>Alerts &amp; Push Notifications</h3>
+
+              <div class="form-row-2">
+                <label class="checkbox-inline">
+                  <input type="checkbox" id="alert-motion-enabled" />
+                  <span>Send Motion Detection Alerts</span>
+                </label>
+                <label class="checkbox-inline">
+                  <input type="checkbox" id="alert-offline-enabled" checked />
+                  <span>Send Camera Offline Alerts</span>
+                </label>
+              </div>
+
+              <label>
+                <span>Alert Cooldown (Seconds per Camera)</span>
+                <input type="number" id="alert-cooldown" min="10" max="3600" value="60" />
+              </label>
+
+              <label>
+                <span>Discord Webhook URL (Optional)</span>
+                <input type="text" id="alert-discord" placeholder="https://discord.com/api/webhooks/..." />
+              </label>
+
+              <div class="form-row-2">
+                <label>
+                  <span>Telegram Bot Token (Optional)</span>
+                  <input type="text" id="alert-tg-token" placeholder="123456:ABC-DEF..." />
+                </label>
+                <label>
+                  <span>Telegram Chat ID (Optional)</span>
+                  <input type="text" id="alert-tg-chat" placeholder="-100123456789" />
+                </label>
+              </div>
+
+              <label>
+                <span>ntfy.sh Topic URL (Optional)</span>
+                <input type="text" id="alert-ntfy" placeholder="https://ntfy.sh/my-lquid8-alerts" />
+              </label>
+
               <div id="cleanup-last-info" class="muted small-text"></div>
 
               <div class="card-actions">
                 <button type="submit" class="btn btn-primary">Save Settings</button>
+                <button type="button" id="btn-test-alert" class="btn btn-secondary">🔔 Send Test Alert</button>
                 <button type="button" id="btn-run-cleanup" class="btn btn-secondary">🧹 Run Cleanup Now</button>
               </div>
             </form>
@@ -390,11 +433,11 @@
 
   <!-- Add / Edit Camera Modal -->
   <div id="camera-modal" class="modal hidden">
-    <div class="modal-backdrop" onclick="window.qvr.closeCameraModal()"></div>
+    <div class="modal-backdrop" onclick="window.lquid8.closeCameraModal()"></div>
     <div class="modal-dialog lg">
       <div class="modal-header">
         <h3 id="cam-modal-title">Add Camera</h3>
-        <button class="btn-icon" onclick="window.qvr.closeCameraModal()">✕</button>
+        <button class="btn-icon" onclick="window.lquid8.closeCameraModal()">✕</button>
       </div>
       <form id="camera-form" class="modal-body">
         <input type="hidden" id="cam-id" />
@@ -471,7 +514,7 @@
         </div>
 
         <hr class="divider" />
-        <h4>Recording &amp; Storage Setup</h4>
+        <h4>Recording, Motion &amp; Storage Setup</h4>
 
         <div class="form-row-3">
           <label>
@@ -515,11 +558,28 @@
             <span>Save Subfolder Name (inside Save DIR)</span>
             <input type="text" id="cam-save-subdir" placeholder="Auto from camera name" />
           </label>
+          <label>
+            <span>Motion Detection Sensitivity</span>
+            <select id="cam-motion-sens">
+              <option value="0.04">Low (Large Movement Only)</option>
+              <option value="0.022" selected>Medium (Recommended)</option>
+              <option value="0.01">High (Small Movement)</option>
+            </select>
+          </label>
+        </div>
+
+        <div class="form-row-2">
           <div class="checkbox-stack">
             <label class="checkbox-inline">
               <input type="checkbox" id="cam-rec-enabled" checked />
               <span>Enable Recording</span>
             </label>
+            <label class="checkbox-inline">
+              <input type="checkbox" id="cam-motion-enabled" checked />
+              <span>Enable Motion Detection &amp; Timeline Markers</span>
+            </label>
+          </div>
+          <div class="checkbox-stack">
             <label class="checkbox-inline">
               <input type="checkbox" id="cam-ptz-enabled" />
               <span>Enable ONVIF PTZ Controls</span>
@@ -532,23 +592,24 @@
         </div>
 
         <div class="modal-footer">
-          <button type="button" class="btn btn-ghost" onclick="window.qvr.closeCameraModal()">Cancel</button>
+          <button type="button" class="btn btn-ghost" onclick="window.lquid8.closeCameraModal()">Cancel</button>
           <button type="submit" class="btn btn-primary">Save Camera</button>
         </div>
       </form>
     </div>
   </div>
 
-  <!-- Full Camera Control & PTZ Modal (from Live View) -->
+  <!-- Full Camera Control & PTZ + Presets Modal -->
   <div id="control-modal" class="modal hidden">
-    <div class="modal-backdrop" onclick="window.qvr.closeControlModal()"></div>
+    <div class="modal-backdrop" onclick="window.lquid8.closeControlModal()"></div>
     <div class="modal-dialog xl">
       <div class="modal-header">
         <div class="control-modal-title">
           <h3 id="ctrl-cam-name">Camera Control</h3>
           <span id="ctrl-rec-badge" class="pill">IDLE</span>
+          <span id="ctrl-health-badge" class="pill">--</span>
         </div>
-        <button class="btn-icon" onclick="window.qvr.closeControlModal()">✕</button>
+        <button class="btn-icon" onclick="window.lquid8.closeControlModal()">✕</button>
       </div>
       <div class="modal-body control-modal-grid">
         <div class="ctrl-video-stage">
@@ -591,6 +652,18 @@
               <button class="btn btn-sm btn-ghost" id="ctrl-ptz-stop">■ Stop</button>
             </div>
           </div>
+
+          <div class="ctrl-section">
+            <div class="presets-head">
+              <h4>ONVIF PTZ Presets</h4>
+              <button id="ctrl-presets-refresh" class="btn btn-xs btn-ghost">↻</button>
+            </div>
+            <div id="ctrl-presets-list" class="presets-list"></div>
+            <div class="preset-add-row">
+              <input type="text" id="ctrl-preset-name" placeholder="New preset name..." maxlength="32" />
+              <button id="ctrl-preset-save" class="btn btn-xs btn-primary">+ Save</button>
+            </div>
+          </div>
         </div>
       </div>
     </div>
@@ -598,11 +671,11 @@
 
   <!-- Folder Browser Modal -->
   <div id="dir-modal" class="modal hidden">
-    <div class="modal-backdrop" onclick="window.qvr.closeDirModal()"></div>
+    <div class="modal-backdrop" onclick="window.lquid8.closeDirModal()"></div>
     <div class="modal-dialog">
       <div class="modal-header">
         <h3>Select Recordings Save Folder</h3>
-        <button class="btn-icon" onclick="window.qvr.closeDirModal()">✕</button>
+        <button class="btn-icon" onclick="window.lquid8.closeDirModal()">✕</button>
       </div>
       <div class="modal-body">
         <div class="dir-path-bar">
@@ -615,7 +688,7 @@
           <button id="dir-btn-mkdir" class="btn btn-sm btn-secondary">+ New Folder</button>
         </div>
         <div class="modal-footer">
-          <button type="button" class="btn btn-ghost" onclick="window.qvr.closeDirModal()">Cancel</button>
+          <button type="button" class="btn btn-ghost" onclick="window.lquid8.closeDirModal()">Cancel</button>
           <button type="button" id="dir-btn-select" class="btn btn-primary">Use This Folder</button>
         </div>
       </div>

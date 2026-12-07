@@ -1,6 +1,6 @@
 FROM node:20-alpine
 
-# Install FFmpeg (for RTSP/ONVIF/HTTP/HLS streaming, recording, snapshots, probing) and timezone data
+# Install FFmpeg (for RTSP/ONVIF/HTTP/HLS streaming, recording, snapshots, motion detection) and timezone data
 RUN apk add --no-cache ffmpeg tzdata ca-certificates
 
 WORKDIR /app
@@ -14,13 +14,13 @@ COPY server ./server
 COPY public ./public
 
 # Create default persistent directories
-RUN mkdir -p /config /recordings /tmp/qvr-streams
+RUN mkdir -p /config /recordings /tmp/lquid8-streams
 
 ENV NODE_ENV=production \
     PORT=8080 \
     CONFIG_DIR=/config \
     RECORDINGS_DIR=/recordings \
-    STREAMS_DIR=/tmp/qvr-streams \
+    STREAMS_DIR=/tmp/lquid8-streams \
     TZ=UTC
 
 EXPOSE 8080

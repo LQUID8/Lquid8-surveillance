@@ -57,6 +57,7 @@ const PATHS = {
   users: path.join(CONFIG_DIR, 'users.json'),
   cameras: path.join(CONFIG_DIR, 'cameras.json'),
   meta: path.join(CONFIG_DIR, 'recordings-meta.json'),
+  events: path.join(CONFIG_DIR, 'events.json'),
 };
 
 function initStore() {
@@ -67,6 +68,18 @@ function initStore() {
   } catch (err) {
     console.warn(`[store] Could not create recordings dir ${settings.recordingsDir}:`, err.message);
   }
+}
+
+function defaultAlertsConfig() {
+  return {
+    motionAlertsEnabled: false,
+    offlineAlertsEnabled: true,
+    cooldownSeconds: 60,
+    discordWebhook: '',
+    telegramBotToken: '',
+    telegramChatId: '',
+    ntfyUrl: '',
+  };
 }
 
 function getSettings() {
@@ -81,6 +94,7 @@ function getSettings() {
       maxStorageGb: Math.max(0, Number(existing.maxStorageGb) || 0),
       defaultTransport: existing.defaultTransport === 'udp' ? 'udp' : 'tcp',
       appName: (!existing.appName || existing.appName === 'QVR Surveillance') ? 'LQUID8 Surveillance' : existing.appName,
+      alerts: { ...defaultAlertsConfig(), ...(existing.alerts || {}) },
       jwtSecret: existing.jwtSecret,
     };
   }
@@ -93,6 +107,7 @@ function getSettings() {
     maxStorageGb: 0,
     defaultTransport: 'tcp',
     appName: 'LQUID8 Surveillance',
+    alerts: defaultAlertsConfig(),
     jwtSecret: crypto.randomBytes(48).toString('hex'),
   };
   writeJsonAtomic(PATHS.settings, initial);
@@ -101,6 +116,33 @@ function getSettings() {
 
 function updateSettings(patch) {
   const current = getSettings();
+  const nextAlerts = patch.alerts
+    ? {
+        ...current.alerts,
+        motionAlertsEnabled: patch.alerts.motionAlertsEnabled !== undefined
+          ? Boolean(patch.alerts.motionAlertsEnabled)
+          : current.alerts.motionAlertsEnabled,
+        offlineAlertsEnabled: patch.alerts.offlineAlertsEnabled !== undefined
+          ? Boolean(patch.alerts.offlineAlertsEnabled)
+          : current.alerts.offlineAlertsEnabled,
+        cooldownSeconds: patch.alerts.cooldownSeconds !== undefined
+          ? Math.max(10, Math.min(3600, Number(patch.alerts.cooldownSeconds) || 60))
+          : current.alerts.cooldownSeconds,
+        discordWebhook: patch.alerts.discordWebhook !== undefined
+          ? String(patch.alerts.discordWebhook).trim()
+          : current.alerts.discordWebhook,
+        telegramBotToken: patch.alerts.telegramBotToken !== undefined
+          ? String(patch.alerts.telegramBotToken).trim()
+          : current.alerts.telegramBotToken,
+        telegramChatId: patch.alerts.telegramChatId !== undefined
+          ? String(patch.alerts.telegramChatId).trim()
+          : current.alerts.telegramChatId,
+        ntfyUrl: patch.alerts.ntfyUrl !== undefined
+          ? String(patch.alerts.ntfyUrl).trim()
+          : current.alerts.ntfyUrl,
+      }
+    : current.alerts;
+
   const next = {
     ...current,
     recordingsDir: patch.recordingsDir ? path.resolve(String(patch.recordingsDir).trim()) : current.recordingsDir,
@@ -121,11 +163,11 @@ function updateSettings(patch) {
       : current.maxStorageGb,
     defaultTransport: patch.defaultTransport === 'udp' ? 'udp' : (patch.defaultTransport === 'tcp' ? 'tcp' : current.defaultTransport),
     appName: patch.appName ? String(patch.appName).trim().slice(0, 48) : current.appName,
+    alerts: nextAlerts,
     jwtSecret: current.jwtSecret,
   };
   ensureDir(next.recordingsDir);
-  // Test write access
-  const probeFile = path.join(next.recordingsDir, `.qvr-write-test-${Date.now()}`);
+  const probeFile = path.join(next.recordingsDir, `.lquid8-write-test-${Date.now()}`);
   fs.writeFileSync(probeFile, 'ok');
   fs.unlinkSync(probeFile);
   writeJsonAtomic(PATHS.settings, next);
@@ -165,6 +207,23 @@ function saveRecordingsMeta(meta) {
   writeJsonAtomic(PATHS.meta, meta);
 }
 
+function getEvents() {
+  return readJson(PATHS.events, []);
+}
+
+function addEvent(event) {
+  const events = getEvents();
+  events.unshift(event);
+  // Keep latest 2000 events in index
+  if (events.length > 2000) events.length = 2000;
+  writeJsonAtomic(PATHS.events, events);
+  return event;
+}
+
+function saveEvents(events) {
+  writeJsonAtomic(PATHS.events, events);
+}
+
 module.exports = {
   CONFIG_DIR,
   DEFAULT_RECORDINGS_DIR,
@@ -185,4 +244,7 @@ module.exports = {
   getCameraById,
   getRecordingsMeta,
   saveRecordingsMeta,
+  getEvents,
+  addEvent,
+  saveEvents,
 };

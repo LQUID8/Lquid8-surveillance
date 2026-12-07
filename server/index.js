@@ -10,6 +10,7 @@ const profiles = require('./cameraProfiles');
 const discovery = require('./discovery');
 const engine = require('./ffmpegEngine');
 const retention = require('./retention');
+const notifications = require('./notifications');
 
 const PORT = Number(process.env.PORT) || 8080;
 
@@ -118,7 +119,7 @@ app.delete('/api/users/:id', auth.requireAuth, auth.requireAdmin, (req, res) => 
 });
 
 // ============================================================================
-// Settings, Storage Directory & Retention Cleanup Routes
+// Settings, Storage Directory, Alerts & Retention Cleanup Routes
 // ============================================================================
 
 app.get('/api/settings', auth.requireAuth, (_req, res) => {
@@ -138,7 +139,6 @@ app.put('/api/settings', auth.requireAuth, auth.requireAdmin, (req, res) => {
     const prev = store.getSettings();
     const updated = store.updateSettings(req.body || {});
     retention.startRetentionScheduler();
-    // If recordingsDir or defaultSegmentMinutes changed, restart active recorders
     if (
       prev.recordingsDir !== updated.recordingsDir ||
       prev.defaultSegmentMinutes !== updated.defaultSegmentMinutes
@@ -155,6 +155,21 @@ app.put('/api/settings', auth.requireAuth, auth.requireAdmin, (req, res) => {
     });
   } catch (err) {
     res.status(400).json({ error: `Could not update settings: ${err.message}` });
+  }
+});
+
+app.post('/api/alerts/test', auth.requireAuth, auth.requireAdmin, async (_req, res) => {
+  try {
+    const result = await notifications.dispatchAlert({
+      key: 'test',
+      type: 'test',
+      title: 'LQUID8 Surveillance — Test Alert',
+      message: `Test notification sent at ${new Date().toLocaleString()}`,
+      bypassCooldown: true,
+    });
+    res.json({ ok: true, result });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
   }
 });
 
@@ -240,7 +255,7 @@ app.post('/api/discovery/onvif-probe', auth.requireAuth, async (req, res) => {
 });
 
 // ============================================================================
-// Cameras CRUD, Stream Probe, Recording, Live View & PTZ Control
+// Cameras CRUD, Stream Probe, Recording, Live View & PTZ + Presets
 // ============================================================================
 
 function sanitizeCameraForClient(cam) {
@@ -300,6 +315,8 @@ app.post('/api/cameras', auth.requireAuth, auth.requireAdmin, (req, res) => {
       schedule: body.schedule || { days: [0, 1, 2, 3, 4, 5, 6], startTime: '00:00', endTime: '23:59' },
       ptzEnabled: Boolean(body.ptzEnabled),
       audioEnabled: body.audioEnabled !== false,
+      motionEnabled: body.motionEnabled !== false,
+      motionSensitivity: Number(body.motionSensitivity) || 0.022,
       createdAt: new Date().toISOString(),
     };
 
@@ -354,6 +371,8 @@ app.put('/api/cameras/:id', auth.requireAuth, auth.requireAdmin, (req, res) => {
     schedule: body.schedule !== undefined ? body.schedule : prev.schedule,
     ptzEnabled: body.ptzEnabled !== undefined ? Boolean(body.ptzEnabled) : prev.ptzEnabled,
     audioEnabled: body.audioEnabled !== undefined ? Boolean(body.audioEnabled) : prev.audioEnabled,
+    motionEnabled: body.motionEnabled !== undefined ? Boolean(body.motionEnabled) : (prev.motionEnabled !== false),
+    motionSensitivity: body.motionSensitivity !== undefined ? (Number(body.motionSensitivity) || 0.022) : (prev.motionSensitivity || 0.022),
   };
 
   cameras[idx] = updated;
@@ -396,7 +415,7 @@ app.post('/api/cameras/:id/live/start', auth.requireAuth, (req, res) => {
   if (!cam) return res.status(404).json({ error: 'Camera not found.' });
   const quality = req.body?.quality === 'sub' ? 'sub' : 'main';
   const stream = engine.startLiveStream(cam, quality);
-  res.json({ ok: true, playlist: stream.playlist, quality });
+  res.json({ ok: true, playlist: stream.playlist, quality, shared: Boolean(stream.shared) });
 });
 
 app.post('/api/cameras/:id/live/stop', auth.requireAuth, (req, res) => {
@@ -429,6 +448,28 @@ app.post('/api/cameras/:id/ptz', auth.requireAuth, async (req, res) => {
   }
 });
 
+app.get('/api/cameras/:id/ptz/presets', auth.requireAuth, async (req, res) => {
+  const cam = store.getCameraById(req.params.id);
+  if (!cam) return res.status(404).json({ error: 'Camera not found.' });
+  try {
+    const presets = await discovery.getPtzPresets(cam);
+    res.json({ ok: true, presets });
+  } catch (err) {
+    res.status(400).json({ error: `Could not load presets: ${err.message}`, presets: [] });
+  }
+});
+
+app.post('/api/cameras/:id/ptz/presets', auth.requireAuth, async (req, res) => {
+  const cam = store.getCameraById(req.params.id);
+  if (!cam) return res.status(404).json({ error: 'Camera not found.' });
+  try {
+    const result = await discovery.setPtzPreset(cam, req.body?.name);
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({ error: `Could not save preset: ${err.message}` });
+  }
+});
+
 app.post('/api/cameras/:id/ptz/preset', auth.requireAuth, async (req, res) => {
   const cam = store.getCameraById(req.params.id);
   if (!cam) return res.status(404).json({ error: 'Camera not found.' });
@@ -438,6 +479,45 @@ app.post('/api/cameras/:id/ptz/preset', auth.requireAuth, async (req, res) => {
     res.json(result);
   } catch (err) {
     res.status(400).json({ error: `PTZ preset failed: ${err.message}` });
+  }
+});
+
+app.delete('/api/cameras/:id/ptz/presets/:token', auth.requireAuth, async (req, res) => {
+  const cam = store.getCameraById(req.params.id);
+  if (!cam) return res.status(404).json({ error: 'Camera not found.' });
+  try {
+    const result = await discovery.removePtzPreset(cam, req.params.token);
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({ error: `Could not remove preset: ${err.message}` });
+  }
+});
+
+// ============================================================================
+// Motion & Health Events API
+// ============================================================================
+
+app.get('/api/events', auth.requireAuth, (req, res) => {
+  let events = store.getEvents();
+  const { cameraId, date } = req.query;
+  if (cameraId && cameraId !== 'all') {
+    events = events.filter((e) => e.cameraId === cameraId);
+  }
+  if (date && date !== 'all') {
+    events = events.filter((e) => e.date === date);
+  }
+  res.json({ events: events.slice(0, 300) });
+});
+
+app.get('/api/events/snapshot', auth.requireAuth, (req, res) => {
+  try {
+    const rel = String(req.query.path || '');
+    if (!rel) return res.status(404).end();
+    const full = retention.resolveRecordingPath(rel);
+    if (!fs.existsSync(full)) return res.status(404).end();
+    res.sendFile(full);
+  } catch {
+    res.status(400).end();
   }
 });
 
@@ -536,7 +616,6 @@ app.use('/streams/:cameraId/:quality', auth.requireAuth, (req, res, next) => {
   express.static(path.join(engine.STREAMS_DIR, req.params.cameraId, req.params.quality))(req, res, next);
 });
 
-// Serve hls.js locally so the app works 100% offline on isolated surveillance VLANs
 app.get('/vendor/hls.min.js', (_req, res) => {
   const hlsPath = path.join(__dirname, '..', 'node_modules', 'hls.js', 'dist', 'hls.min.js');
   if (fs.existsSync(hlsPath)) {
@@ -548,19 +627,18 @@ app.get('/vendor/hls.min.js', (_req, res) => {
 
 app.use(express.static(path.join(__dirname, '..', 'public')));
 
-// Fallback to SPA index.html
 app.get('*', (_req, res) => {
   res.sendFile(path.join(__dirname, '..', 'public', 'index.html'));
 });
 
 const server = app.listen(PORT, '0.0.0.0', () => {
-  console.log(`[qvr-surveillance] Listening on http://0.0.0.0:${PORT}`);
+  console.log(`[LQUID8 Surveillance] Listening on http://0.0.0.0:${PORT}`);
   engine.startEngineLoop();
   retention.startRetentionScheduler();
 });
 
 function gracefulShutdown() {
-  console.log('[qvr-surveillance] Shutting down cleanly...');
+  console.log('[LQUID8 Surveillance] Shutting down cleanly...');
   retention.stopRetentionScheduler();
   engine.shutdownAll();
   server.close(() => process.exit(0));
