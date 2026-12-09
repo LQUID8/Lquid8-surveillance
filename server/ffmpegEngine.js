@@ -4,20 +4,26 @@ const { spawn, execFile } = require('child_process');
 const { v4: uuidv4 } = require('uuid');
 const store = require('./store');
 const notifications = require('./notifications');
+const aiDetector = require('./aiDetector');
 
 const STREAMS_DIR = path.resolve(process.env.STREAMS_DIR || '/tmp/lquid8-streams');
 
-// Active unified recording/restreaming pipelines keyed by cameraId
 const recorders = new Map();
-// Standalone live HLS processes (used when camera is not recording, or when 'sub' stream is requested)
 const liveStreams = new Map();
-// Camera health cache keyed by cameraId
 const cameraHealth = new Map();
-// Motion debounce timestamps keyed by cameraId
 const lastMotionAt = new Map();
+let motionBusy = false;
 
 function ensureCleanDir(dir) {
   fs.mkdirSync(dir, { recursive: true });
+}
+
+function getLocalDateKey(ts = Date.now()) {
+  const d = new Date(ts);
+  const yyyy = d.getFullYear();
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  return `${yyyy}-${mm}-${dd}`;
 }
 
 function getInputArgs(url, transport = 'tcp') {
@@ -27,6 +33,40 @@ function getInputArgs(url, transport = 'tcp') {
   }
   args.push('-fflags', '+genpts+discardcorrupt', '-use_wallclock_as_timestamps', '1', '-i', url);
   return args;
+}
+
+function buildPrivacyDrawboxes(masks) {
+  if (!Array.isArray(masks) || masks.length === 0) return '';
+  return masks
+    .filter((m) => m && m.w > 0.01 && m.h > 0.01)
+    .map((m) => {
+      const x = Math.max(0, Math.min(1, Number(m.x) || 0)).toFixed(4);
+      const y = Math.max(0, Math.min(1, Number(m.y) || 0)).toFixed(4);
+      const w = Math.max(0.01, Math.min(1, Number(m.w) || 0.1)).toFixed(4);
+      const h = Math.max(0.01, Math.min(1, Number(m.h) || 0.1)).toFixed(4);
+      return `drawbox=x=iw*${x}:y=ih*${y}:w=iw*${w}:h=ih*${h}:color=black@1:t=fill`;
+    })
+    .join(',');
+}
+
+function buildMotionFilter(camera) {
+  const sensitivity = Math.max(0.005, Math.min(0.2, Number(camera.motionSensitivity) || 0.022));
+  const chain = ['fps=1'];
+  const maskFilter = buildPrivacyDrawboxes(camera.privacyMasks);
+  if (maskFilter) chain.push(maskFilter);
+
+  const z = camera.motionZone;
+  if (z && Number(z.w) > 0.05 && Number(z.h) > 0.05 && (Number(z.w) < 0.99 || Number(z.h) < 0.99)) {
+    const x = Math.max(0, Math.min(0.95, Number(z.x) || 0)).toFixed(4);
+    const y = Math.max(0, Math.min(0.95, Number(z.y) || 0)).toFixed(4);
+    const w = Math.max(0.05, Math.min(1 - Number(x), Number(z.w))).toFixed(4);
+    const h = Math.max(0.05, Math.min(1 - Number(y), Number(z.h))).toFixed(4);
+    chain.push(`crop=iw*${w}:ih*${h}:iw*${x}:ih*${y}`);
+  }
+
+  chain.push('scale=320:-1');
+  chain.push(`select='gt(scene,${sensitivity})'`);
+  return chain.join(',');
 }
 
 function probeStream(url, transport = 'tcp') {
@@ -88,13 +128,10 @@ function getCameraRecordingsDir(camera) {
 }
 
 function getTodayFolder(baseDir) {
-  const now = new Date();
-  const yyyy = now.getFullYear();
-  const mm = String(now.getMonth() + 1).padStart(2, '0');
-  const dd = String(now.getDate()).padStart(2, '0');
-  const dir = path.join(baseDir, `${yyyy}-${mm}-${dd}`);
+  const dateKey = getLocalDateKey();
+  const dir = path.join(baseDir, dateKey);
   ensureCleanDir(dir);
-  return { dir, dateKey: `${yyyy}-${mm}-${dd}` };
+  return { dir, dateKey };
 }
 
 function isWithinSchedule(camera) {
@@ -132,11 +169,6 @@ function updateHealth(cameraId, patch) {
   return next;
 }
 
-// ============================================================================
-// Unified Single-Connection Pipeline (Recording + Instant Main HLS + Motion)
-// Opens ONLY 1 RTSP connection per camera, solving Tapo's 2-stream limit!
-// ============================================================================
-
 function startRecording(camera, { manual = false } = {}) {
   const existing = recorders.get(camera.id);
   if (existing && existing.proc && !existing.proc.killed) {
@@ -171,6 +203,7 @@ function startRecording(camera, { manual = false } = {}) {
     segmentMinutes,
     dateKey,
     startedAt: new Date().toISOString(),
+    startedMs: Date.now(),
     lastError: '',
     retryTimer: null,
     proc: null,
@@ -178,7 +211,6 @@ function startRecording(camera, { manual = false } = {}) {
   };
   recorders.set(camera.id, state);
 
-  // Probe stream codec first so H.265/MJPEG cameras copy for recording & transcode for live HLS
   probeStream(camera.streamUrl, camera.transport || settings.defaultTransport || 'tcp').then((probe) => {
     const current = recorders.get(camera.id);
     if (!current || current !== state || current.stopping) return;
@@ -219,6 +251,7 @@ function startRecording(camera, { manual = false } = {}) {
 
     const isH264 = probe.videoCodec && probe.videoCodec.toLowerCase() === 'h264';
     const isMjpeg = camera.protocol === 'http-mjpeg';
+    const maskFilter = buildPrivacyDrawboxes(camera.privacyMasks);
 
     const args = [
       ...getInputArgs(camera.streamUrl, camera.transport || settings.defaultTransport || 'tcp'),
@@ -231,7 +264,8 @@ function startRecording(camera, { manual = false } = {}) {
     } else {
       args.push('-an');
     }
-    if (isMjpeg) {
+    if (isMjpeg || maskFilter) {
+      if (maskFilter) args.push('-vf', maskFilter);
       args.push('-c:v', 'libx264', '-preset', 'veryfast', '-pix_fmt', 'yuv420p');
     } else {
       args.push('-c:v', 'copy');
@@ -246,16 +280,17 @@ function startRecording(camera, { manual = false } = {}) {
       outPattern
     );
 
-    // Output 2: Instant Live View HLS (reuses the same 1 camera connection!)
+    // Output 2: Instant Live View HLS (reuses same 1 camera connection)
     args.push('-map', '0:v:0');
     if (camera.audioEnabled !== false && probe.audioCodec) {
       args.push('-map', '0:a:0', '-c:a', 'aac', '-b:a', '96k', '-ar', '44100');
     } else {
       args.push('-an');
     }
-    if (isH264 && !isMjpeg) {
+    if (isH264 && !isMjpeg && !maskFilter) {
       args.push('-c:v', 'copy');
     } else {
+      if (maskFilter) args.push('-vf', maskFilter);
       args.push(
         '-c:v', 'libx264',
         '-preset', 'ultrafast',
@@ -274,20 +309,20 @@ function startRecording(camera, { manual = false } = {}) {
       playlistPath
     );
 
-    // Output 3: Lightweight Motion Detection (2 fps scene change)
+    // Output 3: Lightweight Motion Detection (1 fps, supports motion zone crop + privacy masks)
     if (camera.motionEnabled !== false) {
-      const sensitivity = Math.max(0.005, Math.min(0.2, Number(camera.motionSensitivity) || 0.022));
       args.push(
         '-map', '0:v:0',
         '-an',
-        '-vf', `fps=2,scale=320:-1,select='gt(scene,${sensitivity})'`,
-        '-vsync', 'vfr',
+        '-vf', buildMotionFilter(camera),
+        '-fps_mode', 'vfr',
         '-q:v', '5',
         path.join(motionDir, 'm_%06d.jpg')
       );
     }
 
     current.status = 'recording';
+    current.startedMs = Date.now();
     const proc = spawn('ffmpeg', args, { stdio: ['ignore', 'ignore', 'pipe'] });
     current.proc = proc;
 
@@ -348,8 +383,9 @@ function checkOfflineAlert(camera, health) {
       cameraName: camera.name,
       type: 'offline',
       timestamp: Date.now(),
-      date: new Date().toISOString().slice(0, 10),
+      date: getLocalDateKey(),
       message: health.lastError || 'Camera stream disconnected',
+      labels: [],
       snapshotRelPath: null,
     });
     notifications.dispatchAlert({
@@ -392,15 +428,10 @@ function restartRecording(camera) {
   }, 600);
 }
 
-// ============================================================================
-// Live View HLS (Reuses active recorder's HLS if available — 0 extra camera connections!)
-// ============================================================================
-
 function startLiveStream(camera, quality = 'main') {
   const q = quality === 'sub' && camera.subStreamUrl ? 'sub' : 'main';
   const playlist = `/streams/${camera.id}/${q}/index.m3u8`;
 
-  // If Main stream is requested and unified recorder pipeline is running, reuse it directly!
   const activeRec = recorders.get(camera.id);
   if (q === 'main' && activeRec && !activeRec.stopping) {
     return { key: `${camera.id}:main`, dir: getLiveDir(camera.id, 'main'), playlist, shared: true };
@@ -437,8 +468,10 @@ function startLiveStream(camera, quality = 'main') {
   liveStreams.set(key, entry);
 
   const spawnHls = (forceTranscode) => {
+    const maskFilter = buildPrivacyDrawboxes(camera.privacyMasks);
     const args = [...getInputArgs(sourceUrl, camera.transport || 'tcp')];
-    if (forceTranscode || camera.protocol === 'http-mjpeg') {
+    if (forceTranscode || camera.protocol === 'http-mjpeg' || maskFilter) {
+      if (maskFilter) args.push('-vf', maskFilter);
       args.push(
         '-c:v', 'libx264',
         '-preset', 'ultrafast',
@@ -537,73 +570,121 @@ function stopLiveStream(cameraId, quality = null) {
 }
 
 // ============================================================================
-// Motion Event Scanner (Consumes FFmpeg scene-change JPEGs)
+// Motion Event + AI Object Detection Pipeline
 // ============================================================================
 
-function processMotionFrames() {
-  const cameras = store.getCameras();
-  const settings = store.getSettings();
-  const now = Date.now();
+async function processMotionFrames() {
+  if (motionBusy) return;
+  motionBusy = true;
+  try {
+    const cameras = store.getCameras();
+    const settings = store.getSettings();
+    const now = Date.now();
 
-  for (const cam of cameras) {
-    const motionDir = getMotionDir(cam.id);
-    if (!fs.existsSync(motionDir)) continue;
+    for (const cam of cameras) {
+      const motionDir = getMotionDir(cam.id);
+      if (!fs.existsSync(motionDir)) continue;
 
-    let files = [];
-    try {
-      files = fs.readdirSync(motionDir).filter((f) => f.endsWith('.jpg')).sort();
-    } catch {
-      continue;
-    }
-    if (files.length === 0) continue;
-
-    const lastTs = lastMotionAt.get(cam.id) || 0;
-    const latestFile = files[files.length - 1];
-    const latestPath = path.join(motionDir, latestFile);
-
-    // 15s debounce between motion events per camera
-    if (now - lastTs >= 15000) {
-      lastMotionAt.set(cam.id, now);
-      const eventsDir = path.join(getCameraRecordingsDir(cam), 'events');
-      ensureCleanDir(eventsDir);
-      const tsLabel = new Date(now).toISOString().replace(/[:.]/g, '-');
-      const destFile = `motion_${tsLabel}.jpg`;
-      const destPath = path.join(eventsDir, destFile);
+      let files = [];
       try {
-        fs.copyFileSync(latestPath, destPath);
-        const relPath = path.relative(settings.recordingsDir, destPath).replace(/\\/g, '/');
-        store.addEvent({
-          id: uuidv4(),
-          cameraId: cam.id,
-          cameraName: cam.name,
-          type: 'motion',
-          timestamp: now,
-          date: new Date(now).toISOString().slice(0, 10),
-          snapshotRelPath: relPath,
-        });
-        notifications.dispatchAlert({
-          key: `motion:${cam.id}`,
-          type: 'motion',
-          title: `Motion Detected: ${cam.name}`,
-          message: `Motion detected on ${cam.name} at ${new Date(now).toLocaleTimeString()}`,
-          imagePath: destPath,
-        });
-      } catch (err) {
-        console.error(`[motion:${cam.name}] Failed saving snapshot:`, err.message);
+        files = fs.readdirSync(motionDir).filter((f) => f.endsWith('.jpg')).sort();
+      } catch {
+        continue;
+      }
+      if (files.length === 0) continue;
+
+      const lastTs = lastMotionAt.get(cam.id) || 0;
+      const latestFile = files[files.length - 1];
+      const latestPath = path.join(motionDir, latestFile);
+
+      if (now - lastTs >= 15000) {
+        lastMotionAt.set(cam.id, now);
+        const eventsDir = path.join(getCameraRecordingsDir(cam), 'events');
+        ensureCleanDir(eventsDir);
+        const tsLabel = new Date(now).toISOString().replace(/[:.]/g, '-');
+        const destFile = `motion_${tsLabel}.jpg`;
+        const destPath = path.join(eventsDir, destFile);
+
+        try {
+          fs.copyFileSync(latestPath, destPath);
+          const relPath = path.relative(settings.recordingsDir, destPath).replace(/\\/g, '/');
+
+          // Run AI Object Detection if configured
+          const aiRes = await aiDetector.detectObjects(destPath);
+          const labels = aiRes.labels || [];
+          const detections = aiRes.detections || [];
+
+          store.addEvent({
+            id: uuidv4(),
+            cameraId: cam.id,
+            cameraName: cam.name,
+            type: 'motion',
+            timestamp: now,
+            date: getLocalDateKey(now),
+            labels,
+            detections,
+            snapshotRelPath: relPath,
+          });
+
+          // If AI is enabled, only alert when a watched object label matched
+          const shouldAlert = !aiRes.enabled || (aiRes.matchedAlertLabels && aiRes.matchedAlertLabels.length > 0);
+          if (shouldAlert) {
+            const labelSummary = aiRes.enabled && aiRes.matchedAlertLabels.length > 0
+              ? ` (${aiRes.matchedAlertLabels.join(', ')})`
+              : '';
+            notifications.dispatchAlert({
+              key: `motion:${cam.id}`,
+              type: 'motion',
+              title: `Motion${labelSummary}: ${cam.name}`,
+              message: `Detected on ${cam.name} at ${new Date(now).toLocaleTimeString()}${labelSummary}`,
+              imagePath: destPath,
+            });
+          }
+        } catch (err) {
+          console.error(`[motion:${cam.name}] Failed processing event:`, err.message);
+        }
+      }
+
+      for (const f of files) {
+        try { fs.unlinkSync(path.join(motionDir, f)); } catch {}
       }
     }
+  } finally {
+    motionBusy = false;
+  }
+}
 
-    // Clear processed temp frames
-    for (const f of files) {
-      try { fs.unlinkSync(path.join(motionDir, f)); } catch {}
-    }
+// ============================================================================
+// Stream Freeze Watchdog (Restarts silently frozen FFmpeg streams)
+// ============================================================================
+
+function runFreezeWatchdog() {
+  const now = Date.now();
+  for (const [camId, rec] of recorders.entries()) {
+    if (rec.status !== 'recording' || !rec.proc || rec.stopping) continue;
+    if (now - (rec.startedMs || now) < 50_000) continue;
+
+    const playlistPath = path.join(getLiveDir(camId, 'main'), 'index.m3u8');
+    try {
+      if (fs.existsSync(playlistPath)) {
+        const st = fs.statSync(playlistPath);
+        if (now - st.mtimeMs > 45_000) {
+          const cam = store.getCameraById(camId);
+          if (cam) {
+            console.warn(`[watchdog] Stream frozen on ${cam.name} (no new segments for 45s) — auto-restarting!`);
+            updateHealth(camId, { lastError: 'Watchdog detected frozen stream — restarted' });
+            restartRecording(cam);
+          }
+        }
+      }
+    } catch {}
   }
 }
 
 function syncAllRecorders() {
   const cameras = store.getCameras();
   const validIds = new Set(cameras.map((c) => c.id));
-  const todayKey = new Date().toISOString().slice(0, 10);
+  const todayKey = getLocalDateKey();
 
   for (const camId of recorders.keys()) {
     if (!validIds.has(camId)) stopRecording(camId);
@@ -652,6 +733,36 @@ function captureSnapshot(camera) {
   });
 }
 
+function trimRecording(inputPath, startSec, durationSec) {
+  return new Promise((resolve, reject) => {
+    const s = Math.max(0, Number(startSec) || 0);
+    const d = Math.max(2, Math.min(900, Number(durationSec) || 30));
+    const tmpDir = path.join(STREAMS_DIR, 'exports');
+    ensureCleanDir(tmpDir);
+    const outName = `clip_${Date.now()}.mp4`;
+    const outPath = path.join(tmpDir, outName);
+
+    const args = [
+      '-hide_banner',
+      '-loglevel', 'error',
+      '-ss', String(s),
+      '-i', inputPath,
+      '-t', String(d),
+      '-c', 'copy',
+      '-movflags', '+faststart',
+      '-y',
+      outPath,
+    ];
+
+    execFile('ffmpeg', args, { timeout: 30000 }, (err, _stdout, stderr) => {
+      if (err || !fs.existsSync(outPath)) {
+        return reject(new Error(stderr?.trim() || 'Failed to trim recording clip.'));
+      }
+      resolve({ outPath, outName });
+    });
+  });
+}
+
 function getCameraRuntimeStatus(cameraId) {
   const rec = recorders.get(cameraId);
   const mainLive = liveStreams.get(`${cameraId}:main`);
@@ -691,6 +802,7 @@ function startEngineLoop() {
         try { fs.rmSync(entry.dir, { recursive: true, force: true }); } catch {}
       }
     }
+    runFreezeWatchdog();
     syncAllRecorders();
   }, 30_000);
 }
@@ -718,6 +830,7 @@ module.exports = {
   restartRecording,
   syncAllRecorders,
   captureSnapshot,
+  trimRecording,
   getCameraRuntimeStatus,
   getCameraRecordingsDir,
   startEngineLoop,

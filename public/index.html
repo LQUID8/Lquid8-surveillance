@@ -23,7 +23,6 @@
         </div>
       </div>
 
-      <!-- First-Time Setup Form -->
       <form id="setup-form" class="auth-form hidden">
         <div class="info-banner">
           <strong>First-Time Setup</strong><br />
@@ -45,7 +44,6 @@
         <button type="submit" class="btn btn-primary btn-block">Create Admin Account &amp; Launch</button>
       </form>
 
-      <!-- Login Form -->
       <form id="login-form" class="auth-form hidden">
         <label>
           <span>Username</span>
@@ -55,10 +53,24 @@
           <span>Password</span>
           <input type="password" id="login-password" required autocomplete="current-password" placeholder="Password" />
         </label>
+        <label id="login-2fa-wrap" class="hidden">
+          <span>6-Digit Authenticator Code (2FA)</span>
+          <input type="text" id="login-totp" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" placeholder="123456" autocomplete="one-time-code" />
+        </label>
         <div id="login-error" class="form-error hidden"></div>
         <button type="submit" class="btn btn-primary btn-block">Sign In</button>
       </form>
     </div>
+  </div>
+
+  <!-- Kiosk Exit Floating Bar -->
+  <div id="kiosk-bar" class="kiosk-bar hidden">
+    <span>📺 LQUID8 Wall Mode</span>
+    <label class="checkbox-inline" style="margin:0;">
+      <input type="checkbox" id="kiosk-cycle" />
+      <span>Auto-Cycle (15s)</span>
+    </label>
+    <button id="btn-exit-kiosk" class="btn btn-xs btn-danger">✕ Exit Wall Mode (Esc)</button>
   </div>
 
   <!-- Main LQUID8 Surveillance Application Shell -->
@@ -75,9 +87,7 @@
         </div>
       </div>
       <div class="topbar-right">
-        <button id="btn-quick-live" class="btn btn-accent btn-sm" title="All Cameras Live View">
-          ● Live View
-        </button>
+        <button id="btn-quick-live" class="btn btn-accent btn-sm" title="All Cameras Live View">● Live View</button>
         <span id="topbar-clock" class="clock hide-mobile"></span>
         <span id="topbar-user" class="user-chip hide-mobile"></span>
         <button id="btn-logout" class="btn btn-ghost btn-sm" title="Sign Out">Logout</button>
@@ -100,7 +110,7 @@
             <span class="nav-icon">📡</span><span>Network Scan</span>
           </button>
           <button class="nav-item" data-tab="settings">
-            <span class="nav-icon">⚙️</span><span>Settings &amp; Storage</span>
+            <span class="nav-icon">⚙️</span><span>Settings &amp; Security</span>
           </button>
         </nav>
         <div class="sidebar-footer">
@@ -122,7 +132,7 @@
           <div class="panel-header">
             <div>
               <h2>Live View &amp; Full Control</h2>
-              <p class="muted">Single-connection restreaming with ONVIF PTZ presets, health stats, snapshots &amp; recording control</p>
+              <p class="muted">Ultra-low-latency WebRTC/HLS • Drag tiles to reorder • PTZ presets &amp; Two-Way Talk</p>
             </div>
             <div class="toolbar">
               <div class="layout-switcher" role="group" aria-label="Grid layout">
@@ -135,6 +145,7 @@
                 <option value="main">HD (Main - Shared)</option>
                 <option value="sub">Mobile (Sub)</option>
               </select>
+              <button id="btn-kiosk-mode" class="btn btn-sm btn-secondary hide-mobile">📺 Wall Mode</button>
               <button id="btn-live-refresh" class="btn btn-sm btn-secondary">↻ Reconnect All</button>
             </div>
           </div>
@@ -152,21 +163,47 @@
           <div id="live-grid" class="live-grid layout-2"></div>
         </section>
 
-        <!-- TAB 2: RECORDINGS, TIMELINE & MOTION EVENTS -->
+        <!-- TAB 2: RECORDINGS, TIMELINE, AI EVENTS, CLIP TRIMMER & MULTI-CAM SYNC -->
         <section id="tab-recordings" class="tab-panel">
           <div class="panel-header">
             <div>
-              <h2>Recordings, Timeline &amp; Motion Events</h2>
-              <p class="muted">Review segmented clips (≤ 15 min), jump to orange motion markers, lock evidence, or download MP4</p>
+              <h2>Recordings, AI Events &amp; Sync Playback</h2>
+              <p class="muted">Scrub 24h timeline, filter by AI object, trim &amp; export highlights, or watch 4 cameras side-by-side</p>
             </div>
             <div class="toolbar">
               <select id="rec-filter-cam" class="select-sm"></select>
               <select id="rec-filter-date" class="select-sm"></select>
+              <select id="rec-filter-label" class="select-sm" title="AI Object Filter">
+                <option value="all">All Objects</option>
+                <option value="person">👤 Person</option>
+                <option value="car">🚗 Car</option>
+                <option value="truck">🚚 Truck</option>
+                <option value="dog">🐕 Dog</option>
+                <option value="cat">🐈 Cat</option>
+              </select>
+              <button id="btn-multicam-toggle" class="btn btn-sm btn-secondary">⊞ Multi-Cam Sync</button>
               <button id="btn-rec-refresh" class="btn btn-sm btn-secondary">↻ Refresh</button>
             </div>
           </div>
 
-          <div class="playback-layout">
+          <!-- Multi-Cam Synchronized Playback Panel -->
+          <div id="multicam-panel" class="card hidden" style="margin-bottom:16px;">
+            <div class="panel-header" style="margin-bottom:10px;">
+              <div>
+                <h3>Synchronized Multi-Camera Playback</h3>
+                <p class="muted small-text">Plays up to 4 cameras simultaneously for the selected date</p>
+              </div>
+              <div class="toolbar">
+                <button id="mc-play-all" class="btn btn-sm btn-primary">▶ Play All</button>
+                <button id="mc-pause-all" class="btn btn-sm btn-secondary">⏸ Pause All</button>
+                <input type="range" id="mc-scrubber" min="0" max="900" value="0" style="width:200px;" />
+                <span id="mc-time-label" class="muted small-text">00:00</span>
+              </div>
+            </div>
+            <div id="multicam-grid" class="live-grid layout-2"></div>
+          </div>
+
+          <div id="single-playback-panel" class="playback-layout">
             <div class="player-card">
               <div class="video-wrapper">
                 <video id="playback-video" controls playsinline preload="metadata"></video>
@@ -185,9 +222,20 @@
                   <button class="btn btn-xs speed-btn" data-speed="8">8×</button>
                 </div>
               </div>
+
+              <!-- Quick Clip Trimmer -->
+              <div class="trim-bar">
+                <span class="muted small-text"><strong>✂️ Quick Trim:</strong></span>
+                <label class="trim-field">Start(s) <input type="number" id="trim-start" min="0" value="0" /></label>
+                <button type="button" id="btn-trim-set-start" class="btn btn-xs btn-ghost">Set Now</button>
+                <label class="trim-field">End(s) <input type="number" id="trim-end" min="2" value="30" /></label>
+                <button type="button" id="btn-trim-set-end" class="btn btn-xs btn-ghost">Set Now</button>
+                <button type="button" id="btn-trim-export" class="btn btn-xs btn-accent">⬇ Export Trimmed MP4</button>
+              </div>
+
               <div class="timeline-box">
                 <div class="timeline-header">
-                  <span>24-Hour Timeline <span class="legend-dot blue"></span> Recording <span class="legend-dot orange"></span> Motion Event</span>
+                  <span>24-Hour Timeline <span class="legend-dot blue"></span> Recording <span class="legend-dot orange"></span> Motion / AI Event</span>
                   <span id="timeline-date-label" class="muted">--</span>
                 </div>
                 <div id="timeline-bar" class="timeline-bar"></div>
@@ -197,7 +245,7 @@
               </div>
               <div class="events-strip-box">
                 <div class="timeline-header">
-                  <span>Recent Motion &amp; Health Events</span>
+                  <span>Recent Motion &amp; AI Object Events</span>
                   <span id="events-count" class="muted">0 events</span>
                 </div>
                 <div id="events-strip" class="events-strip"></div>
@@ -219,7 +267,7 @@
           <div class="panel-header">
             <div>
               <h2>Camera Management</h2>
-              <p class="muted">Compatible with ONVIF, RTSP, RTMP, HTTP MJPEG, HLS &amp; 25+ camera brands</p>
+              <p class="muted">ONVIF, RTSP, RTMP, HTTP MJPEG, HLS • Motion Zones &amp; Privacy Masks</p>
             </div>
             <div class="toolbar">
               <button class="btn btn-secondary" onclick="window.lquid8.switchTab('scan')">📡 Scan Network</button>
@@ -257,18 +305,18 @@
           <div id="scan-results" class="scan-results"></div>
         </section>
 
-        <!-- TAB 5: SETTINGS, STORAGE, ALERTS & RETENTION -->
+        <!-- TAB 5: SETTINGS, STORAGE, ALERTS, AI, 2FA & AUDIT LOG -->
         <section id="tab-settings" class="tab-panel">
           <div class="panel-header">
             <div>
-              <h2>Settings, Storage, Alerts &amp; Retention</h2>
-              <p class="muted">Configure recording save directory, ≤ 15 min clip length, auto-cleanup, notifications &amp; accounts</p>
+              <h2>Settings, AI, Alerts &amp; Security</h2>
+              <p class="muted">Configure storage, ≤ 15 min clips, AI object detection, push alerts, 2FA &amp; audit trail</p>
             </div>
           </div>
 
           <div class="settings-grid">
             <form id="settings-form" class="card">
-              <h3>Storage &amp; Recording Policy</h3>
+              <h3>Storage, Streaming &amp; Recording Policy</h3>
 
               <label>
                 <span>Program Title</span>
@@ -328,10 +376,43 @@
                 </label>
               </div>
 
+              <div class="form-row-2">
+                <label class="checkbox-inline">
+                  <input type="checkbox" id="set-auto-cleanup" checked />
+                  <span>Auto-delete expired recordings</span>
+                </label>
+                <label class="checkbox-inline">
+                  <input type="checkbox" id="set-webrtc-enabled" checked />
+                  <span>Enable WebRTC (&lt;0.3s Live + 2-Way Talk)</span>
+                </label>
+              </div>
+
+              <hr class="divider" />
+              <h3>AI Object Detection (CodeProject.AI / YOLO)</h3>
+
               <label class="checkbox-inline">
-                <input type="checkbox" id="set-auto-cleanup" checked />
-                <span>Enable automatic scheduled cleanup of expired recordings</span>
+                <input type="checkbox" id="ai-enabled" />
+                <span>Enable AI Object Detection on motion snapshots (filters out wind/rain false alarms)</span>
               </label>
+
+              <label>
+                <span>AI Vision Detection Endpoint URL</span>
+                <div class="input-with-btn">
+                  <input type="text" id="ai-endpoint" placeholder="http://192.168.68.100:32168/v1/vision/detection" />
+                  <button type="button" id="btn-test-ai" class="btn btn-secondary btn-sm">Test AI</button>
+                </div>
+              </label>
+
+              <div class="form-row-2">
+                <label>
+                  <span>Alert Only On Objects (comma-separated)</span>
+                  <input type="text" id="ai-labels" placeholder="person, car, truck, dog, cat" />
+                </label>
+                <label>
+                  <span>Min Confidence (0.1 – 0.95)</span>
+                  <input type="number" id="ai-confidence" min="0.1" max="0.95" step="0.05" value="0.45" />
+                </label>
+              </div>
 
               <hr class="divider" />
               <h3>Alerts &amp; Push Notifications</h3>
@@ -339,7 +420,7 @@
               <div class="form-row-2">
                 <label class="checkbox-inline">
                   <input type="checkbox" id="alert-motion-enabled" />
-                  <span>Send Motion Detection Alerts</span>
+                  <span>Send Motion / AI Alerts</span>
                 </label>
                 <label class="checkbox-inline">
                   <input type="checkbox" id="alert-offline-enabled" checked />
@@ -382,9 +463,38 @@
               </div>
             </form>
 
-            <!-- Account & Security -->
+            <!-- Security, 2FA, Users & Audit Log -->
             <div class="card">
-              <h3>Security &amp; User Accounts</h3>
+              <h3>Security, 2FA &amp; Accounts</h3>
+
+              <!-- 2FA TOTP Box -->
+              <div class="sub-card">
+                <div class="disk-detail-row">
+                  <strong>Two-Factor Authentication (2FA)</strong>
+                  <span id="totp-status-pill" class="pill">Disabled</span>
+                </div>
+                <p class="muted small-text" style="margin:4px 0 10px;">Protect login with Google Authenticator, Authy, or 1Password (plus 5-attempt brute-force lockout).</p>
+                <div id="totp-disabled-actions">
+                  <button type="button" id="btn-2fa-start" class="btn btn-sm btn-primary">🔐 Enable 2FA</button>
+                </div>
+                <div id="totp-setup-box" class="hidden" style="margin-top:10px;">
+                  <div class="small-text muted">Add this secret key to your Authenticator app:</div>
+                  <code id="totp-secret-code" style="display:block;margin:6px 0;padding:8px;word-break:break-all;font-size:13px;"></code>
+                  <div class="input-with-btn" style="margin-top:8px;">
+                    <input type="text" id="totp-verify-code" maxlength="6" placeholder="Enter 6-digit code" />
+                    <button type="button" id="btn-2fa-confirm" class="btn btn-sm btn-accent">Verify &amp; Activate</button>
+                  </div>
+                </div>
+                <div id="totp-enabled-actions" class="hidden" style="margin-top:8px;">
+                  <div class="input-with-btn">
+                    <input type="password" id="totp-disable-pw" placeholder="Current password to disable 2FA" />
+                    <button type="button" id="btn-2fa-disable" class="btn btn-sm btn-danger">Disable 2FA</button>
+                  </div>
+                </div>
+              </div>
+
+              <hr class="divider" />
+
               <form id="password-form" class="sub-form">
                 <h4>Change My Password</h4>
                 <label>
@@ -414,6 +524,13 @@
                   </div>
                   <button type="submit" class="btn btn-secondary btn-sm">+ Add User</button>
                 </form>
+
+                <hr class="divider" />
+                <div class="presets-head">
+                  <h4>Activity / Audit Log</h4>
+                  <button type="button" id="btn-audit-refresh" class="btn btn-xs btn-ghost">↻ Refresh</button>
+                </div>
+                <div id="audit-list" class="audit-list"></div>
               </div>
             </div>
           </div>
@@ -421,7 +538,6 @@
       </main>
     </div>
 
-    <!-- Mobile Bottom Navigation -->
     <nav class="mobile-nav">
       <button class="mobile-nav-item active" data-tab="live"><span>📹</span><small>Live</small></button>
       <button class="mobile-nav-item" data-tab="recordings"><span>🎞️</span><small>Clips</small></button>
@@ -491,6 +607,7 @@
           <button type="button" id="btn-generate-urls" class="btn btn-sm btn-secondary">⚡ Auto-Fill Stream URLs</button>
           <button type="button" id="btn-onvif-probe" class="btn btn-sm btn-secondary">🔍 ONVIF Auto-Probe</button>
           <button type="button" id="btn-test-stream" class="btn btn-sm btn-accent">▶ Test Connection</button>
+          <button type="button" id="btn-open-zones" class="btn btn-sm btn-secondary hidden">🎯 Draw Motion Zone &amp; Masks</button>
         </div>
         <div id="cam-probe-result" class="probe-result hidden"></div>
 
@@ -599,7 +716,35 @@
     </div>
   </div>
 
-  <!-- Full Camera Control & PTZ + Presets Modal -->
+  <!-- Visual Motion Zone & Privacy Mask Editor Modal -->
+  <div id="zone-modal" class="modal hidden">
+    <div class="modal-backdrop" onclick="window.lquid8.closeZoneModal()"></div>
+    <div class="modal-dialog xl">
+      <div class="modal-header">
+        <h3>🎯 Motion Detection Zone &amp; Privacy Masks</h3>
+        <button class="btn-icon" onclick="window.lquid8.closeZoneModal()">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="toolbar" style="margin-bottom:10px;">
+          <button type="button" id="zone-mode-motion" class="btn btn-sm btn-accent">🟩 Draw Motion Zone</button>
+          <button type="button" id="zone-mode-mask" class="btn btn-sm btn-secondary">⬛ Draw Privacy Mask</button>
+          <button type="button" id="zone-clear-motion" class="btn btn-sm btn-ghost">Clear Motion Zone</button>
+          <button type="button" id="zone-clear-masks" class="btn btn-sm btn-ghost">Clear All Masks</button>
+        </div>
+        <p class="muted small-text" style="margin-top:0;">Click and drag on the camera image below. Green = active motion detection area. Black = privacy mask (hidden from live &amp; recording).</p>
+        <div class="zone-canvas-wrap">
+          <img id="zone-snap-img" alt="Camera Snapshot" />
+          <canvas id="zone-canvas"></canvas>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-ghost" onclick="window.lquid8.closeZoneModal()">Cancel</button>
+          <button type="button" id="btn-save-zones" class="btn btn-primary">Save Zones &amp; Masks</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Full Camera Control, Two-Way Talk & PTZ + Presets Modal -->
   <div id="control-modal" class="modal hidden">
     <div class="modal-backdrop" onclick="window.lquid8.closeControlModal()"></div>
     <div class="modal-dialog xl">
@@ -608,6 +753,7 @@
           <h3 id="ctrl-cam-name">Camera Control</h3>
           <span id="ctrl-rec-badge" class="pill">IDLE</span>
           <span id="ctrl-health-badge" class="pill">--</span>
+          <span id="ctrl-proto-badge" class="pill">HLS</span>
         </div>
         <button class="btn-icon" onclick="window.lquid8.closeControlModal()">✕</button>
       </div>
@@ -617,13 +763,13 @@
         </div>
         <div class="ctrl-sidebar">
           <div class="ctrl-section">
-            <h4>Quick Controls</h4>
+            <h4>Quick Controls &amp; Two-Way Talk</h4>
             <div class="ctrl-btn-grid">
               <button id="ctrl-btn-rec" class="btn btn-danger btn-sm">● Start REC</button>
               <button id="ctrl-btn-snap" class="btn btn-secondary btn-sm">📸 Snapshot</button>
               <button id="ctrl-btn-audio" class="btn btn-secondary btn-sm">🔇 Unmute</button>
+              <button id="ctrl-btn-talk" class="btn btn-primary btn-sm">🎤 Two-Way Talk</button>
               <button id="ctrl-btn-quality" class="btn btn-secondary btn-sm">HD / Sub</button>
-              <button id="ctrl-btn-reconnect" class="btn btn-secondary btn-sm">↻ Reconnect</button>
               <button id="ctrl-btn-edit" class="btn btn-secondary btn-sm">⚙️ Settings</button>
             </div>
           </div>

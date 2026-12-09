@@ -11,6 +11,8 @@ const discovery = require('./discovery');
 const engine = require('./ffmpegEngine');
 const retention = require('./retention');
 const notifications = require('./notifications');
+const aiDetector = require('./aiDetector');
+const go2rtc = require('./go2rtcManager');
 
 const PORT = Number(process.env.PORT) || 8080;
 
@@ -19,19 +21,20 @@ store.initStore();
 const app = express();
 app.disable('x-powered-by');
 app.use(express.json({ limit: '2mb' }));
+app.use(express.text({ type: ['application/sdp', 'text/plain'], limit: '1mb' }));
 app.use(cookieParser());
 
-// Healthcheck endpoint for Docker/Portainer
 app.get('/api/health', (_req, res) => {
   res.json({
     ok: true,
     uptime: Math.floor(process.uptime()),
     needsSetup: auth.needsSetup(),
+    webrtcAvailable: go2rtc.isReady(),
   });
 });
 
 // ============================================================================
-// Authentication & First-Time Setup Routes
+// Authentication, 2FA (TOTP), Lockout & Audit Log Routes
 // ============================================================================
 
 app.get('/api/auth/status', (req, res) => {
@@ -42,6 +45,7 @@ app.get('/api/auth/status', (req, res) => {
     authenticated: Boolean(user),
     user,
     appName: store.getPublicSettings().appName,
+    webrtcAvailable: go2rtc.isReady(),
   });
 });
 
@@ -62,20 +66,31 @@ app.post('/api/auth/login', async (req, res) => {
     if (auth.needsSetup()) {
       return res.status(400).json({ error: 'First-time setup is required.', needsSetup: true });
     }
-    const { username, password } = req.body || {};
-    const user = await auth.authenticate(username, password);
-    if (!user) {
-      return res.status(401).json({ error: 'Invalid username or password.' });
+    const { username, password, totpCode } = req.body || {};
+    const ip = auth.getClientIp(req);
+    const result = await auth.authenticate(username, password, totpCode, ip);
+    if (result.requires2fa && !result.error) {
+      return res.status(200).json({ ok: false, requires2fa: true });
     }
-    const token = auth.signToken(user);
+    if (result.error) {
+      return res.status(result.locked ? 429 : 401).json({
+        error: result.error,
+        requires2fa: Boolean(result.requires2fa),
+      });
+    }
+    const token = auth.signToken(result.user);
     auth.setAuthCookie(res, token);
-    res.json({ ok: true, user });
+    res.json({ ok: true, user: result.user });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
 });
 
-app.post('/api/auth/logout', (_req, res) => {
+app.post('/api/auth/logout', (req, res) => {
+  const user = auth.verifyRequest(req);
+  if (user) {
+    store.addAuditLog({ user: user.username, action: 'logout', detail: 'Signed out', ip: auth.getClientIp(req) });
+  }
   auth.clearAuthCookie(res);
   res.json({ ok: true });
 });
@@ -90,8 +105,39 @@ app.post('/api/auth/password', auth.requireAuth, async (req, res) => {
   }
 });
 
+app.post('/api/auth/2fa/setup', auth.requireAuth, (req, res) => {
+  try {
+    const data = auth.beginTotpSetup(req.user.id);
+    res.json({ ok: true, ...data });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/auth/2fa/verify', auth.requireAuth, (req, res) => {
+  try {
+    auth.confirmTotpSetup(req.user.id, req.body?.code);
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/auth/2fa/disable', auth.requireAuth, (req, res) => {
+  try {
+    auth.disableTotp(req.user.id, req.body?.password);
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.get('/api/audit', auth.requireAuth, auth.requireAdmin, (_req, res) => {
+  res.json({ logs: store.getAuditLogs().slice(0, 200) });
+});
+
 app.get('/api/users', auth.requireAuth, auth.requireAdmin, (_req, res) => {
-  const users = store.getUsers().map(({ passwordHash, ...u }) => u);
+  const users = store.getUsers().map(({ passwordHash, totpSecret, totpPendingSecret, ...u }) => u);
   res.json({ users });
 });
 
@@ -99,6 +145,7 @@ app.post('/api/users', auth.requireAuth, auth.requireAdmin, async (req, res) => 
   try {
     const { username, password, role } = req.body || {};
     const created = await auth.createUser(username, password, role);
+    store.addAuditLog({ user: req.user.username, action: 'user_created', detail: `Created user ${created.username} (${created.role})`, ip: auth.getClientIp(req) });
     res.json({ ok: true, user: created });
   } catch (err) {
     res.status(400).json({ error: err.message });
@@ -110,16 +157,18 @@ app.delete('/api/users/:id', auth.requireAuth, auth.requireAdmin, (req, res) => 
     return res.status(400).json({ error: 'You cannot delete your own account.' });
   }
   const users = store.getUsers();
+  const target = users.find((u) => u.id === req.params.id);
   const next = users.filter((u) => u.id !== req.params.id);
   if (next.length === users.length) {
     return res.status(404).json({ error: 'User not found.' });
   }
   store.saveUsers(next);
+  store.addAuditLog({ user: req.user.username, action: 'user_deleted', detail: `Deleted user ${target?.username || req.params.id}`, ip: auth.getClientIp(req) });
   res.json({ ok: true });
 });
 
 // ============================================================================
-// Settings, Storage Directory, Alerts & Retention Cleanup Routes
+// Settings, Storage, Alerts & AI Object Detection Routes
 // ============================================================================
 
 app.get('/api/settings', auth.requireAuth, (_req, res) => {
@@ -131,6 +180,7 @@ app.get('/api/settings', auth.requireAuth, (_req, res) => {
     disk,
     lastCleanup: meta.lastCleanup || null,
     maxSegmentMinutes: store.MAX_SEGMENT_MINUTES,
+    webrtcAvailable: go2rtc.isReady(),
   });
 });
 
@@ -147,11 +197,13 @@ app.put('/api/settings', auth.requireAuth, auth.requireAdmin, (req, res) => {
         if (cam.recordingEnabled) engine.restartRecording(cam);
       }
     }
+    store.addAuditLog({ user: req.user.username, action: 'settings_updated', detail: 'Updated system/storage/alert settings', ip: auth.getClientIp(req) });
     const { jwtSecret, ...pub } = updated;
     res.json({
       ok: true,
       settings: pub,
       disk: retention.getDiskUsage(pub.recordingsDir),
+      webrtcAvailable: go2rtc.isReady(),
     });
   } catch (err) {
     res.status(400).json({ error: `Could not update settings: ${err.message}` });
@@ -170,6 +222,16 @@ app.post('/api/alerts/test', auth.requireAuth, auth.requireAdmin, async (_req, r
     res.json({ ok: true, result });
   } catch (err) {
     res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/ai/test', auth.requireAuth, auth.requireAdmin, async (req, res) => {
+  try {
+    const url = req.body?.endpointUrl || store.getSettings().ai?.endpointUrl;
+    const result = await aiDetector.testAiEndpoint(url);
+    res.json({ ok: true, result });
+  } catch (err) {
+    res.status(400).json({ error: `AI server unreachable: ${err.message}` });
   }
 });
 
@@ -203,8 +265,9 @@ app.post('/api/storage/mkdir', auth.requireAuth, auth.requireAdmin, (req, res) =
   }
 });
 
-app.post('/api/storage/cleanup', auth.requireAuth, auth.requireAdmin, (_req, res) => {
+app.post('/api/storage/cleanup', auth.requireAuth, auth.requireAdmin, (req, res) => {
   const summary = retention.runRetentionCleanup();
+  store.addAuditLog({ user: req.user.username, action: 'manual_cleanup', detail: `Removed ${summary.deletedFiles} expired files`, ip: auth.getClientIp(req) });
   res.json({
     ok: true,
     summary,
@@ -255,7 +318,7 @@ app.post('/api/discovery/onvif-probe', auth.requireAuth, async (req, res) => {
 });
 
 // ============================================================================
-// Cameras CRUD, Stream Probe, Recording, Live View & PTZ + Presets
+// Cameras CRUD, WebRTC, Zones, Snapshots & PTZ + Presets
 // ============================================================================
 
 function sanitizeCameraForClient(cam) {
@@ -317,6 +380,8 @@ app.post('/api/cameras', auth.requireAuth, auth.requireAdmin, (req, res) => {
       audioEnabled: body.audioEnabled !== false,
       motionEnabled: body.motionEnabled !== false,
       motionSensitivity: Number(body.motionSensitivity) || 0.022,
+      motionZone: body.motionZone || null,
+      privacyMasks: Array.isArray(body.privacyMasks) ? body.privacyMasks : [],
       createdAt: new Date().toISOString(),
     };
 
@@ -324,6 +389,8 @@ app.post('/api/cameras', auth.requireAuth, auth.requireAdmin, (req, res) => {
     cameras.push(cam);
     store.saveCameras(cameras);
     engine.syncAllRecorders();
+    go2rtc.syncStreams();
+    store.addAuditLog({ user: req.user.username, action: 'camera_added', detail: `Added camera ${cam.name}`, ip: auth.getClientIp(req) });
 
     res.json({ ok: true, camera: sanitizeCameraForClient(cam) });
   } catch (err) {
@@ -373,6 +440,8 @@ app.put('/api/cameras/:id', auth.requireAuth, auth.requireAdmin, (req, res) => {
     audioEnabled: body.audioEnabled !== undefined ? Boolean(body.audioEnabled) : prev.audioEnabled,
     motionEnabled: body.motionEnabled !== undefined ? Boolean(body.motionEnabled) : (prev.motionEnabled !== false),
     motionSensitivity: body.motionSensitivity !== undefined ? (Number(body.motionSensitivity) || 0.022) : (prev.motionSensitivity || 0.022),
+    motionZone: body.motionZone !== undefined ? body.motionZone : (prev.motionZone || null),
+    privacyMasks: body.privacyMasks !== undefined ? (Array.isArray(body.privacyMasks) ? body.privacyMasks : []) : (prev.privacyMasks || []),
   };
 
   cameras[idx] = updated;
@@ -380,12 +449,15 @@ app.put('/api/cameras/:id', auth.requireAuth, auth.requireAdmin, (req, res) => {
 
   engine.stopLiveStream(updated.id);
   engine.restartRecording(updated);
+  go2rtc.syncStreams();
+  store.addAuditLog({ user: req.user.username, action: 'camera_updated', detail: `Updated camera ${updated.name}`, ip: auth.getClientIp(req) });
 
   res.json({ ok: true, camera: sanitizeCameraForClient(updated) });
 });
 
 app.delete('/api/cameras/:id', auth.requireAuth, auth.requireAdmin, (req, res) => {
   const cameras = store.getCameras();
+  const target = cameras.find((c) => c.id === req.params.id);
   const next = cameras.filter((c) => c.id !== req.params.id);
   if (next.length === cameras.length) {
     return res.status(404).json({ error: 'Camera not found.' });
@@ -393,6 +465,7 @@ app.delete('/api/cameras/:id', auth.requireAuth, auth.requireAdmin, (req, res) =
   engine.stopRecording(req.params.id);
   engine.stopLiveStream(req.params.id);
   store.saveCameras(next);
+  store.addAuditLog({ user: req.user.username, action: 'camera_deleted', detail: `Deleted camera ${target?.name || req.params.id}`, ip: auth.getClientIp(req) });
   res.json({ ok: true });
 });
 
@@ -415,7 +488,13 @@ app.post('/api/cameras/:id/live/start', auth.requireAuth, (req, res) => {
   if (!cam) return res.status(404).json({ error: 'Camera not found.' });
   const quality = req.body?.quality === 'sub' ? 'sub' : 'main';
   const stream = engine.startLiveStream(cam, quality);
-  res.json({ ok: true, playlist: stream.playlist, quality, shared: Boolean(stream.shared) });
+  res.json({
+    ok: true,
+    playlist: stream.playlist,
+    quality,
+    shared: Boolean(stream.shared),
+    webrtcAvailable: go2rtc.isReady(),
+  });
 });
 
 app.post('/api/cameras/:id/live/stop', auth.requireAuth, (req, res) => {
@@ -423,7 +502,22 @@ app.post('/api/cameras/:id/live/stop', auth.requireAuth, (req, res) => {
   res.json({ ok: true });
 });
 
-app.post('/api/cameras/:id/snapshot', auth.requireAuth, async (req, res) => {
+// Ultra-low-latency WebRTC SDP exchange (supports Two-Way Audio via go2rtc)
+app.post('/api/cameras/:id/webrtc', auth.requireAuth, async (req, res) => {
+  const cam = store.getCameraById(req.params.id);
+  if (!cam) return res.status(404).json({ error: 'Camera not found.' });
+  try {
+    const quality = req.query.quality === 'sub' ? 'sub' : 'main';
+    const sdpOffer = typeof req.body === 'string' ? req.body : (req.body?.sdp || '');
+    const sdpAnswer = await go2rtc.exchangeWebRtcOffer(cam, quality, sdpOffer);
+    res.setHeader('Content-Type', 'application/sdp');
+    res.send(sdpAnswer);
+  } catch (err) {
+    res.status(503).json({ error: err.message });
+  }
+});
+
+async function handleSnapshot(req, res) {
   const cam = store.getCameraById(req.params.id);
   if (!cam) return res.status(404).json({ error: 'Camera not found.' });
   try {
@@ -434,7 +528,10 @@ app.post('/api/cameras/:id/snapshot', auth.requireAuth, async (req, res) => {
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
-});
+}
+
+app.get('/api/cameras/:id/snapshot', auth.requireAuth, handleSnapshot);
+app.post('/api/cameras/:id/snapshot', auth.requireAuth, handleSnapshot);
 
 app.post('/api/cameras/:id/ptz', auth.requireAuth, async (req, res) => {
   const cam = store.getCameraById(req.params.id);
@@ -442,6 +539,9 @@ app.post('/api/cameras/:id/ptz', auth.requireAuth, async (req, res) => {
   try {
     const { action, speed } = req.body || {};
     const result = await discovery.sendPtzCommand(cam, action, speed);
+    if (action !== 'stop') {
+      store.addAuditLog({ user: req.user.username, action: 'ptz_move', detail: `${cam.name}: ${action}`, ip: auth.getClientIp(req) });
+    }
     res.json(result);
   } catch (err) {
     res.status(400).json({ error: `PTZ command failed: ${err.message}` });
@@ -494,17 +594,21 @@ app.delete('/api/cameras/:id/ptz/presets/:token', auth.requireAuth, async (req, 
 });
 
 // ============================================================================
-// Motion & Health Events API
+// Motion, AI Object & Health Events API
 // ============================================================================
 
 app.get('/api/events', auth.requireAuth, (req, res) => {
   let events = store.getEvents();
-  const { cameraId, date } = req.query;
+  const { cameraId, date, label } = req.query;
   if (cameraId && cameraId !== 'all') {
     events = events.filter((e) => e.cameraId === cameraId);
   }
   if (date && date !== 'all') {
     events = events.filter((e) => e.date === date);
+  }
+  if (label && label !== 'all') {
+    const target = String(label).toLowerCase();
+    events = events.filter((e) => Array.isArray(e.labels) && e.labels.includes(target));
   }
   res.json({ events: events.slice(0, 300) });
 });
@@ -522,7 +626,7 @@ app.get('/api/events/snapshot', auth.requireAuth, (req, res) => {
 });
 
 // ============================================================================
-// Recordings List, Timeline Playback (HTTP Range), Lock & Delete
+// Recordings List, Playback (HTTP Range), Clip Trimmer, Lock & Delete
 // ============================================================================
 
 app.get('/api/recordings', auth.requireAuth, (req, res) => {
@@ -586,6 +690,22 @@ app.get('/api/recordings/download/:id', auth.requireAuth, (req, res) => {
   }
 });
 
+app.get('/api/recordings/trim/:id', auth.requireAuth, async (req, res) => {
+  try {
+    const { relPath, fullPath } = decodeClipId(req.params.id);
+    if (!fs.existsSync(fullPath)) return res.status(404).json({ error: 'Recording not found.' });
+    const startSec = Number(req.query.start) || 0;
+    const durationSec = Number(req.query.duration) || 30;
+    const { outPath, outName } = await engine.trimRecording(fullPath, startSec, durationSec);
+    store.addAuditLog({ user: req.user.username, action: 'clip_trimmed', detail: `${relPath} (${startSec}s +${durationSec}s)`, ip: auth.getClientIp(req) });
+    res.download(outPath, outName, () => {
+      try { fs.unlinkSync(outPath); } catch {}
+    });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
 app.post('/api/recordings/:id/lock', auth.requireAuth, (req, res) => {
   try {
     const { relPath } = decodeClipId(req.params.id);
@@ -600,6 +720,7 @@ app.delete('/api/recordings/:id', auth.requireAuth, auth.requireAdmin, (req, res
   try {
     const { relPath } = decodeClipId(req.params.id);
     retention.deleteRecording(relPath);
+    store.addAuditLog({ user: req.user.username, action: 'clip_deleted', detail: relPath, ip: auth.getClientIp(req) });
     res.json({ ok: true });
   } catch (err) {
     res.status(400).json({ error: err.message });
@@ -633,6 +754,7 @@ app.get('*', (_req, res) => {
 
 const server = app.listen(PORT, '0.0.0.0', () => {
   console.log(`[LQUID8 Surveillance] Listening on http://0.0.0.0:${PORT}`);
+  go2rtc.start();
   engine.startEngineLoop();
   retention.startRetentionScheduler();
 });
@@ -641,6 +763,7 @@ function gracefulShutdown() {
   console.log('[LQUID8 Surveillance] Shutting down cleanly...');
   retention.stopRetentionScheduler();
   engine.shutdownAll();
+  go2rtc.stop();
   server.close(() => process.exit(0));
   setTimeout(() => process.exit(0), 5000);
 }

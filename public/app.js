@@ -3,17 +3,28 @@
     user: null,
     settings: null,
     disk: null,
+    webrtcAvailable: false,
     profiles: [],
     cameras: [],
     clips: [],
     events: [],
+    currentClipId: null,
     activeTab: 'live',
     liveLayout: 2,
     liveQuality: 'main',
-    hlsPlayers: new Map(),
+    livePlayers: new Map(), // camId -> { destroy() }
     ctrlCameraId: null,
     ctrlQuality: 'main',
-    ctrlHls: null,
+    ctrlPlayer: null,
+    ctrlTalkStream: null,
+    kioskActive: false,
+    kioskTimer: null,
+    kioskIdx: 0,
+    multicamMode: false,
+    zoneCamId: null,
+    zoneMode: 'motion', // 'motion' | 'mask'
+    zoneDraftMotion: null,
+    zoneDraftMasks: [],
     dirCurrent: '/recordings',
     dirParent: null,
   };
@@ -70,15 +81,18 @@
   }
 
   // ==========================================================================
-  // Auth & First-Time Setup
+  // Auth, First-Time Setup & 2FA (TOTP)
   // ==========================================================================
 
   function showAuth(needsSetup) {
     destroyAllLivePlayers();
+    exitKioskMode();
     $('#app-shell').classList.add('hidden');
     $('#auth-screen').classList.remove('hidden');
     $('#setup-form').classList.toggle('hidden', !needsSetup);
     $('#login-form').classList.toggle('hidden', needsSetup);
+    $('#login-2fa-wrap').classList.add('hidden');
+    $('#login-totp').value = '';
     $('#auth-subtitle').textContent = needsSetup
       ? 'First-Time Administrator Setup'
       : 'Sign in to access cameras & recordings';
@@ -87,6 +101,7 @@
   async function boot() {
     try {
       const status = await api('/api/auth/status');
+      state.webrtcAvailable = Boolean(status.webrtcAvailable);
       if (status.appName) {
         $('#auth-brand-title').textContent = status.appName;
         $('#topbar-app-name').textContent = status.appName;
@@ -112,6 +127,7 @@
     $('#app-shell').classList.remove('hidden');
     $('#topbar-user').textContent = `${state.user.username} (${state.user.role})`;
     $('#users-admin-section').classList.toggle('hidden', state.user.role !== 'admin');
+    syncTotpUi();
 
     if (window.innerWidth <= 768) {
       state.liveLayout = 1;
@@ -120,7 +136,10 @@
     }
 
     await Promise.all([loadProfiles(), loadSettings(), loadCameras(), loadSubnets()]);
-    if (state.user.role === 'admin') loadUsers();
+    if (state.user.role === 'admin') {
+      loadUsers();
+      loadAuditLogs();
+    }
     switchTab('live');
   }
 
@@ -157,8 +176,15 @@
         body: {
           username: $('#login-username').value.trim(),
           password: $('#login-password').value,
+          totpCode: $('#login-totp').value.trim(),
         },
       });
+      if (res.requires2fa) {
+        $('#login-2fa-wrap').classList.remove('hidden');
+        $('#login-totp').focus();
+        toast('Enter your 6-digit 2FA authenticator code.');
+        return;
+      }
       state.user = res.user;
       await launchApp();
     } catch (err) {
@@ -173,8 +199,59 @@
     showAuth(false);
   });
 
+  function syncTotpUi() {
+    const enabled = Boolean(state.user?.totpEnabled);
+    const pill = $('#totp-status-pill');
+    pill.textContent = enabled ? 'Enabled' : 'Disabled';
+    pill.className = `pill ${enabled ? 'pill-ok' : ''}`;
+    $('#totp-disabled-actions').classList.toggle('hidden', enabled);
+    $('#totp-enabled-actions').classList.toggle('hidden', !enabled);
+    if (enabled) $('#totp-setup-box').classList.add('hidden');
+  }
+
+  $('#btn-2fa-start').addEventListener('click', async () => {
+    try {
+      const res = await api('/api/auth/2fa/setup', { method: 'POST' });
+      $('#totp-secret-code').textContent = res.secret;
+      $('#totp-setup-box').classList.remove('hidden');
+      $('#totp-verify-code').value = '';
+      $('#totp-verify-code').focus();
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  });
+
+  $('#btn-2fa-confirm').addEventListener('click', async () => {
+    try {
+      await api('/api/auth/2fa/verify', {
+        method: 'POST',
+        body: { code: $('#totp-verify-code').value.trim() },
+      });
+      state.user.totpEnabled = true;
+      syncTotpUi();
+      toast('2FA enabled! Your account is now protected.');
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  });
+
+  $('#btn-2fa-disable').addEventListener('click', async () => {
+    try {
+      await api('/api/auth/2fa/disable', {
+        method: 'POST',
+        body: { password: $('#totp-disable-pw').value },
+      });
+      $('#totp-disable-pw').value = '';
+      state.user.totpEnabled = false;
+      syncTotpUi();
+      toast('2FA disabled.');
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  });
+
   // ==========================================================================
-  // Navigation & Clock
+  // Navigation, Clock & Background Polling
   // ==========================================================================
 
   function switchTab(tab) {
@@ -189,7 +266,10 @@
     }
     if (tab === 'recordings') loadRecordings();
     if (tab === 'cameras') renderCamerasList();
-    if (tab === 'settings') loadSettings();
+    if (tab === 'settings') {
+      loadSettings();
+      if (state.user?.role === 'admin') loadAuditLogs();
+    }
   }
 
   $$('.nav-item, .mobile-nav-item').forEach((btn) => {
@@ -238,8 +318,84 @@
   }
 
   // ==========================================================================
-  // Live View & Low-Latency HLS Streaming
+  // WebRTC (<0.3s + Two-Way Audio) & HLS Player Engine
   // ==========================================================================
+
+  async function attachWebRtc(videoEl, cameraId, quality, { sendAudioStream = null, onReady, onFail } = {}) {
+    let pc = null;
+    try {
+      pc = new RTCPeerConnection({ iceServers: [] });
+      pc.addTransceiver('video', { direction: 'recvonly' });
+      if (sendAudioStream) {
+        for (const track of sendAudioStream.getAudioTracks()) {
+          pc.addTrack(track, sendAudioStream);
+        }
+      } else {
+        pc.addTransceiver('audio', { direction: 'recvonly' });
+      }
+
+      const remoteStream = new MediaStream();
+      pc.ontrack = (ev) => {
+        remoteStream.addTrack(ev.track);
+        videoEl.srcObject = remoteStream;
+        videoEl.play().catch(() => {});
+        if (onReady) onReady();
+      };
+
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+
+      await new Promise((resolve) => {
+        if (pc.iceGatheringState === 'complete') return resolve();
+        const t = setTimeout(resolve, 1500);
+        pc.onicegatheringstatechange = () => {
+          if (pc.iceGatheringState === 'complete') {
+            clearTimeout(t);
+            resolve();
+          }
+        };
+      });
+
+      const res = await fetch(`/api/cameras/${cameraId}/webrtc?quality=${quality}`, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/sdp' },
+        body: pc.localDescription.sdp,
+      });
+      if (!res.ok) throw new Error('WebRTC unavailable');
+      const answerSdp = await res.text();
+      await pc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
+
+      // Timeout fallback if no track arrives within 4s
+      const trackTimer = setTimeout(() => {
+        if (remoteStream.getTracks().length === 0) {
+          try { pc.close(); } catch {}
+          if (onFail) onFail();
+        }
+      }, 4000);
+
+      pc.onconnectionstatechange = () => {
+        if (pc.connectionState === 'connected') clearTimeout(trackTimer);
+        if (pc.connectionState === 'failed') {
+          clearTimeout(trackTimer);
+          if (onFail) onFail();
+        }
+      };
+
+      return {
+        proto: 'WebRTC',
+        destroy() {
+          clearTimeout(trackTimer);
+          try { pc.close(); } catch {}
+          videoEl.srcObject = null;
+        },
+      };
+    } catch {
+      if (pc) try { pc.close(); } catch {}
+      if (onFail) onFail();
+      return null;
+    }
+  }
 
   function attachHls(videoEl, playlistUrl, onReady, onError) {
     let attempts = 0;
@@ -288,6 +444,7 @@
 
     tryLoad();
     return {
+      proto: 'HLS',
       destroy() {
         if (timer) clearTimeout(timer);
         if (hls) hls.destroy();
@@ -298,11 +455,78 @@
     };
   }
 
+  async function connectSmartPlayer(cam, videoEl, quality, { overlay, onProto, sendAudioStream = null } = {}) {
+    let activePlayer = null;
+    const startHlsFallback = async () => {
+      try {
+        const res = await api(`/api/cameras/${cam.id}/live/start`, {
+          method: 'POST',
+          body: { quality },
+        });
+        if (onProto) onProto('HLS');
+        activePlayer = attachHls(
+          videoEl,
+          res.playlist,
+          () => { if (overlay) overlay.classList.add('hidden'); },
+          (errMsg) => {
+            if (overlay) {
+              overlay.textContent = errMsg;
+              overlay.classList.remove('hidden');
+            }
+          }
+        );
+      } catch (err) {
+        if (overlay) overlay.textContent = err.message;
+      }
+    };
+
+    const useWebRtc = state.webrtcAvailable && (state.settings?.webrtcEnabled !== false);
+    if (useWebRtc) {
+      let fellBack = false;
+      activePlayer = await attachWebRtc(videoEl, cam.id, quality, {
+        sendAudioStream,
+        onReady: () => {
+          if (onProto) onProto('WebRTC');
+          if (overlay) overlay.classList.add('hidden');
+        },
+        onFail: () => {
+          if (fellBack) return;
+          fellBack = true;
+          startHlsFallback();
+        },
+      });
+    } else {
+      await startHlsFallback();
+    }
+
+    return {
+      destroy() {
+        if (activePlayer) activePlayer.destroy();
+      },
+    };
+  }
+
   function destroyAllLivePlayers() {
-    for (const player of state.hlsPlayers.values()) {
+    for (const player of state.livePlayers.values()) {
       player.destroy();
     }
-    state.hlsPlayers.clear();
+    state.livePlayers.clear();
+  }
+
+  // ==========================================================================
+  // Live View Grid, Drag-and-Drop Reorder & Kiosk Wall Mode
+  // ==========================================================================
+
+  function getOrderedCameras() {
+    let order = [];
+    try { order = JSON.parse(localStorage.getItem('lquid8_cam_order') || '[]'); } catch {}
+    if (!Array.isArray(order) || order.length === 0) return [...state.cameras];
+    const rank = new Map(order.map((id, i) => [id, i]));
+    return [...state.cameras].sort((a, b) => (rank.get(a.id) ?? 999) - (rank.get(b.id) ?? 999));
+  }
+
+  function saveCameraOrder(ids) {
+    localStorage.setItem('lquid8_cam_order', JSON.stringify(ids));
   }
 
   function formatHealthSummary(rt) {
@@ -313,6 +537,8 @@
     if (rt.fps) parts.push(rt.fps);
     return parts.join(' • ') || (rt.online ? 'Online' : 'Offline');
   }
+
+  let dragSrcId = null;
 
   function renderLiveGrid() {
     destroyAllLivePlayers();
@@ -327,12 +553,14 @@
     }
     empty.classList.add('hidden');
 
-    for (const cam of state.cameras) {
+    const ordered = getOrderedCameras();
+    for (const cam of ordered) {
       const isRec = Boolean(cam.runtime?.recording);
       const isOnline = Boolean(cam.runtime?.online);
       const tile = document.createElement('div');
       tile.className = 'cam-tile';
       tile.dataset.camId = cam.id;
+      tile.draggable = true;
       tile.innerHTML = `
         <div class="cam-tile-head">
           <div class="cam-tile-title">
@@ -342,7 +570,10 @@
               ${escHtml(formatHealthSummary(cam.runtime))}
             </span>
           </div>
-          <span class="pill" data-rec-label="${cam.id}">${isRec ? 'REC' : 'LIVE'}</span>
+          <div style="display:flex;gap:4px;">
+            <span class="pill" data-proto="${cam.id}">...</span>
+            <span class="pill" data-rec-label="${cam.id}">${isRec ? 'REC' : 'LIVE'}</span>
+          </div>
         </div>
         <div class="cam-video-box">
           <video muted autoplay playsinline></video>
@@ -359,8 +590,28 @@
         </div>
       `;
 
+      // Drag-and-drop reorder
+      tile.addEventListener('dragstart', () => { dragSrcId = cam.id; });
+      tile.addEventListener('dragover', (e) => { e.preventDefault(); tile.classList.add('drag-over'); });
+      tile.addEventListener('dragleave', () => tile.classList.remove('drag-over'));
+      tile.addEventListener('drop', (e) => {
+        e.preventDefault();
+        tile.classList.remove('drag-over');
+        if (!dragSrcId || dragSrcId === cam.id) return;
+        const ids = getOrderedCameras().map((c) => c.id);
+        const fromIdx = ids.indexOf(dragSrcId);
+        const toIdx = ids.indexOf(cam.id);
+        if (fromIdx >= 0 && toIdx >= 0) {
+          ids.splice(fromIdx, 1);
+          ids.splice(toIdx, 0, dragSrcId);
+          saveCameraOrder(ids);
+          renderLiveGrid();
+        }
+      });
+
       const video = tile.querySelector('video');
       const overlay = tile.querySelector('.cam-video-overlay');
+      const protoEl = tile.querySelector(`[data-proto="${cam.id}"]`);
 
       tile.querySelector('[data-act="control"]').addEventListener('click', () => openControlModal(cam.id));
       tile.querySelector('[data-act="rec"]').addEventListener('click', () => toggleCameraRecord(cam.id));
@@ -375,28 +626,12 @@
       });
 
       grid.appendChild(tile);
-      startTileStream(cam, video, overlay);
-    }
-  }
-
-  async function startTileStream(cam, video, overlay) {
-    try {
-      const res = await api(`/api/cameras/${cam.id}/live/start`, {
-        method: 'POST',
-        body: { quality: state.liveQuality },
+      connectSmartPlayer(cam, video, state.liveQuality, {
+        overlay,
+        onProto: (p) => { if (protoEl) protoEl.textContent = p; },
+      }).then((player) => {
+        state.livePlayers.set(cam.id, player);
       });
-      const player = attachHls(
-        video,
-        res.playlist,
-        () => overlay.classList.add('hidden'),
-        (errMsg) => {
-          overlay.textContent = errMsg;
-          overlay.classList.remove('hidden');
-        }
-      );
-      state.hlsPlayers.set(cam.id, player);
-    } catch (err) {
-      overlay.textContent = err.message;
     }
   }
 
@@ -423,6 +658,55 @@
       }
     }
   }
+
+  // Wall-Monitor Kiosk Mode
+  function enterKioskMode() {
+    state.kioskActive = true;
+    document.body.classList.add('kiosk-mode');
+    $('#kiosk-bar').classList.remove('hidden');
+    if (document.documentElement.requestFullscreen) {
+      document.documentElement.requestFullscreen().catch(() => {});
+    }
+  }
+
+  function exitKioskMode() {
+    state.kioskActive = false;
+    document.body.classList.remove('kiosk-mode');
+    $('#kiosk-bar').classList.add('hidden');
+    $('#kiosk-cycle').checked = false;
+    if (state.kioskTimer) {
+      clearInterval(state.kioskTimer);
+      state.kioskTimer = null;
+    }
+    if (document.fullscreenElement && document.exitFullscreen) {
+      document.exitFullscreen().catch(() => {});
+    }
+    $$('.cam-tile').forEach((t) => t.classList.remove('hidden'));
+  }
+
+  $('#btn-kiosk-mode').addEventListener('click', enterKioskMode);
+  $('#btn-exit-kiosk').addEventListener('click', exitKioskMode);
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && state.kioskActive) exitKioskMode();
+  });
+
+  $('#kiosk-cycle').addEventListener('change', (e) => {
+    if (state.kioskTimer) clearInterval(state.kioskTimer);
+    if (!e.target.checked) {
+      $$('.cam-tile').forEach((t) => t.classList.remove('hidden'));
+      $('#live-grid').className = `live-grid layout-${state.liveLayout}`;
+      return;
+    }
+    const cycle = () => {
+      const tiles = $$('.cam-tile');
+      if (tiles.length === 0) return;
+      $('#live-grid').className = 'live-grid layout-1';
+      tiles.forEach((t, i) => t.classList.toggle('hidden', i !== (state.kioskIdx % tiles.length)));
+      state.kioskIdx++;
+    };
+    cycle();
+    state.kioskTimer = setInterval(cycle, 15000);
+  });
 
   $$('.layout-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -477,7 +761,7 @@
   }
 
   // ==========================================================================
-  // Full Control, PTZ & ONVIF Presets Modal
+  // Full Control, Two-Way Talk & ONVIF PTZ + Presets Modal
   // ==========================================================================
 
   async function openControlModal(camId) {
@@ -489,6 +773,8 @@
     $('#ctrl-digital-zoom').value = '1';
     $('#ctrl-zoom-label').textContent = '1.0×';
     $('#ctrl-video').style.transform = 'scale(1)';
+    $('#ctrl-btn-talk').textContent = '🎤 Two-Way Talk';
+    $('#ctrl-btn-talk').className = 'btn btn-primary btn-sm';
     syncControlModalHeader(cam);
     $('#control-modal').classList.remove('hidden');
     loadControlStream();
@@ -508,23 +794,45 @@
     btn.className = `btn btn-sm ${isRec ? 'btn-danger' : 'btn-accent'}`;
   }
 
-  async function loadControlStream() {
-    if (state.ctrlHls) {
-      state.ctrlHls.destroy();
-      state.ctrlHls = null;
+  async function loadControlStream(sendAudioStream = null) {
+    if (state.ctrlPlayer) {
+      state.ctrlPlayer.destroy();
+      state.ctrlPlayer = null;
     }
     const cam = state.cameras.find((c) => c.id === state.ctrlCameraId);
     if (!cam) return;
-    try {
-      const res = await api(`/api/cameras/${cam.id}/live/start`, {
-        method: 'POST',
-        body: { quality: state.ctrlQuality },
-      });
-      state.ctrlHls = attachHls($('#ctrl-video'), res.playlist);
-    } catch (err) {
-      toast(err.message, 'err');
-    }
+    state.ctrlPlayer = await connectSmartPlayer(cam, $('#ctrl-video'), state.ctrlQuality, {
+      sendAudioStream,
+      onProto: (p) => { $('#ctrl-proto-badge').textContent = p; },
+    });
   }
+
+  $('#ctrl-btn-talk').addEventListener('click', async () => {
+    const btn = $('#ctrl-btn-talk');
+    if (state.ctrlTalkStream) {
+      state.ctrlTalkStream.getTracks().forEach((t) => t.stop());
+      state.ctrlTalkStream = null;
+      btn.textContent = '🎤 Two-Way Talk';
+      btn.className = 'btn btn-primary btn-sm';
+      loadControlStream();
+      toast('Two-Way Talk ended');
+      return;
+    }
+    if (!state.webrtcAvailable) {
+      return toast('Two-Way Talk requires WebRTC (go2rtc) enabled.', 'err');
+    }
+    try {
+      const mic = await navigator.mediaDevices.getUserMedia({ audio: true });
+      state.ctrlTalkStream = mic;
+      btn.textContent = '🔴 Stop Talking';
+      btn.className = 'btn btn-danger btn-sm';
+      $('#ctrl-video').muted = false;
+      await loadControlStream(mic);
+      toast('Microphone live — speaking through camera');
+    } catch (err) {
+      toast(`Mic access denied (HTTPS or localhost required by browser): ${err.message}`, 'err');
+    }
+  });
 
   async function loadPtzPresets() {
     const list = $('#ctrl-presets-list');
@@ -591,9 +899,13 @@
   });
 
   function closeControlModal() {
-    if (state.ctrlHls) {
-      state.ctrlHls.destroy();
-      state.ctrlHls = null;
+    if (state.ctrlTalkStream) {
+      state.ctrlTalkStream.getTracks().forEach((t) => t.stop());
+      state.ctrlTalkStream = null;
+    }
+    if (state.ctrlPlayer) {
+      state.ctrlPlayer.destroy();
+      state.ctrlPlayer = null;
     }
     state.ctrlCameraId = null;
     $('#control-modal').classList.add('hidden');
@@ -614,7 +926,6 @@
     toast(`Switched to ${state.ctrlQuality === 'main' ? 'HD Main' : 'Mobile Sub'} stream`);
     loadControlStream();
   });
-  $('#ctrl-btn-reconnect').addEventListener('click', () => loadControlStream());
   $('#ctrl-btn-edit').addEventListener('click', () => {
     const id = state.ctrlCameraId;
     closeControlModal();
@@ -641,13 +952,8 @@
 
   $$('.ptz-btn').forEach((btn) => {
     const action = btn.dataset.ptz;
-    const startMove = (e) => {
-      e.preventDefault();
-      sendPtz(action);
-    };
-    const stopMove = () => {
-      if (action !== 'home') sendPtz('stop');
-    };
+    const startMove = (e) => { e.preventDefault(); sendPtz(action); };
+    const stopMove = () => { if (action !== 'home') sendPtz('stop'); };
     btn.addEventListener('mousedown', startMove);
     btn.addEventListener('mouseup', stopMove);
     btn.addEventListener('touchstart', startMove, { passive: false });
@@ -656,12 +962,13 @@
   $('#ctrl-ptz-stop').addEventListener('click', () => sendPtz('stop'));
 
   // ==========================================================================
-  // Recordings, 24h Timeline & Motion Event Markers
+  // Recordings, AI Events, Clip Trimmer & Synchronized Multi-Cam Playback
   // ==========================================================================
 
   async function loadRecordings() {
     const camFilter = $('#rec-filter-cam').value || 'all';
     const dateFilter = $('#rec-filter-date').value || 'all';
+    const labelFilter = $('#rec-filter-label').value || 'all';
 
     const prevCam = $('#rec-filter-cam').value;
     $('#rec-filter-cam').innerHTML =
@@ -670,7 +977,7 @@
     if (prevCam) $('#rec-filter-cam').value = prevCam;
 
     try {
-      const qs = new URLSearchParams({ cameraId: camFilter, date: dateFilter });
+      const qs = new URLSearchParams({ cameraId: camFilter, date: dateFilter, label: labelFilter });
       const [recRes, evtRes] = await Promise.all([
         api(`/api/recordings?${qs}`),
         api(`/api/events?${qs}`),
@@ -687,6 +994,7 @@
       }
 
       renderClipsAndTimeline();
+      if (state.multicamMode) renderMultiCamSync();
     } catch (err) {
       toast(err.message, 'err');
     }
@@ -712,12 +1020,13 @@
     bar.innerHTML = '';
     strip.innerHTML = '';
 
+    const nowLocal = new Date();
+    const todayLocal = `${nowLocal.getFullYear()}-${String(nowLocal.getMonth() + 1).padStart(2, '0')}-${String(nowLocal.getDate()).padStart(2, '0')}`;
     const timelineDate = $('#rec-filter-date').value !== 'all'
       ? $('#rec-filter-date').value
-      : (state.clips[0]?.date || state.events[0]?.date || new Date().toISOString().slice(0, 10));
+      : (state.clips[0]?.date || state.events[0]?.date || todayLocal);
     $('#timeline-date-label').textContent = timelineDate;
 
-    // Render blue recording segments
     const dayClips = state.clips.filter((c) => c.date === timelineDate);
     for (const clip of dayClips) {
       const dt = new Date(clip.startTime);
@@ -735,7 +1044,6 @@
       bar.appendChild(seg);
     }
 
-    // Render orange motion event markers on the 24h timeline
     const dayEvents = state.events.filter((e) => e.date === timelineDate && e.type === 'motion');
     for (const evt of dayEvents) {
       const dt = new Date(evt.timestamp);
@@ -744,26 +1052,28 @@
       const dot = document.createElement('div');
       dot.className = 'timeline-event-dot';
       dot.style.left = `${leftPct}%`;
-      dot.title = `Motion: ${evt.cameraName} at ${formatTime(evt.timestamp)}`;
+      const lbls = (evt.labels || []).length ? ` [${evt.labels.join(', ')}]` : '';
+      dot.title = `Motion${lbls}: ${evt.cameraName} at ${formatTime(evt.timestamp)}`;
       dot.addEventListener('click', () => jumpToTimestamp(evt.cameraId, evt.timestamp));
       bar.appendChild(dot);
     }
 
-    // Render events thumbnail strip
     const motionEvents = state.events.filter((e) => e.type === 'motion');
-    $('#events-count').textContent = `${motionEvents.length} motion event${motionEvents.length === 1 ? '' : 's'}`;
+    $('#events-count').textContent = `${motionEvents.length} event${motionEvents.length === 1 ? '' : 's'}`;
     if (motionEvents.length === 0) {
-      strip.innerHTML = `<span class="muted small-text">No motion events recorded yet.</span>`;
+      strip.innerHTML = `<span class="muted small-text">No motion/AI events recorded yet.</span>`;
     } else {
       for (const evt of motionEvents.slice(0, 30)) {
         const card = document.createElement('div');
         card.className = 'event-thumb-card';
         const imgUrl = evt.snapshotRelPath ? `/api/events/snapshot?path=${encodeURIComponent(evt.snapshotRelPath)}` : '';
+        const tagsHtml = (evt.labels || []).slice(0, 2).map((l) => `<span class="ai-tag">${escHtml(l)}</span>`).join('');
         card.innerHTML = `
           ${imgUrl ? `<img src="${imgUrl}" loading="lazy" alt="Motion" />` : ''}
           <div class="event-thumb-meta">
             <div><strong>${escHtml(evt.cameraName)}</strong></div>
             <div class="muted">${formatTime(evt.timestamp)}</div>
+            ${tagsHtml ? `<div style="margin-top:3px;">${tagsHtml}</div>` : ''}
           </div>
         `;
         card.addEventListener('click', () => jumpToTimestamp(evt.cameraId, evt.timestamp));
@@ -816,6 +1126,7 @@
   }
 
   function playClip(clip, seekSec = 0) {
+    state.currentClipId = clip.id;
     const video = $('#playback-video');
     $('#playback-placeholder').classList.add('hidden');
     video.src = `/api/recordings/stream/${clip.id}`;
@@ -829,6 +1140,71 @@
     $$('.clip-row').forEach((r) => r.classList.toggle('active', r.dataset.clipId === clip.id));
   }
 
+  // Quick Clip Trimmer
+  $('#btn-trim-set-start').addEventListener('click', () => {
+    $('#trim-start').value = Math.floor($('#playback-video').currentTime || 0);
+  });
+  $('#btn-trim-set-end').addEventListener('click', () => {
+    $('#trim-end').value = Math.ceil($('#playback-video').currentTime || 30);
+  });
+  $('#btn-trim-export').addEventListener('click', () => {
+    if (!state.currentClipId) return toast('Play a recording clip first.', 'err');
+    const start = Math.max(0, Number($('#trim-start').value) || 0);
+    const end = Math.max(start + 2, Number($('#trim-end').value) || start + 30);
+    const dur = end - start;
+    window.location.href = `/api/recordings/trim/${state.currentClipId}?start=${start}&duration=${dur}`;
+    toast(`Exporting ${dur}s trimmed MP4 clip...`);
+  });
+
+  // Synchronized Multi-Cam Playback
+  $('#btn-multicam-toggle').addEventListener('click', () => {
+    state.multicamMode = !state.multicamMode;
+    $('#multicam-panel').classList.toggle('hidden', !state.multicamMode);
+    $('#single-playback-panel').classList.toggle('hidden', state.multicamMode);
+    $('#btn-multicam-toggle').classList.toggle('btn-primary', state.multicamMode);
+    if (state.multicamMode) renderMultiCamSync();
+  });
+
+  function renderMultiCamSync() {
+    const grid = $('#multicam-grid');
+    grid.innerHTML = '';
+    const byCam = new Map();
+    for (const c of state.clips) {
+      if (!byCam.has(c.cameraId)) byCam.set(c.cameraId, c);
+    }
+    const picks = Array.from(byCam.values()).slice(0, 4);
+    if (picks.length === 0) {
+      grid.innerHTML = `<div class="muted" style="padding:20px;">No clips available for multi-cam sync.</div>`;
+      return;
+    }
+    for (const clip of picks) {
+      const tile = document.createElement('div');
+      tile.className = 'cam-tile';
+      tile.innerHTML = `
+        <div class="cam-tile-head">
+          <strong>${escHtml(clip.cameraName)}</strong>
+          <span class="muted small-text">${formatTime(clip.startTime)}</span>
+        </div>
+        <div class="cam-video-box">
+          <video class="mc-video" src="/api/recordings/stream/${clip.id}" muted playsinline controls></video>
+        </div>
+      `;
+      grid.appendChild(tile);
+    }
+  }
+
+  $('#mc-play-all').addEventListener('click', () => $$('.mc-video').forEach((v) => v.play().catch(() => {})));
+  $('#mc-pause-all').addEventListener('click', () => $$('.mc-video').forEach((v) => v.pause()));
+  $('#mc-scrubber').addEventListener('input', (e) => {
+    const sec = Number(e.target.value) || 0;
+    const mm = String(Math.floor(sec / 60)).padStart(2, '0');
+    const ss = String(sec % 60).padStart(2, '0');
+    $('#mc-time-label').textContent = `${mm}:${ss}`;
+    $$('.mc-video').forEach((v) => {
+      if (Number.isFinite(v.duration) && sec < v.duration) v.currentTime = sec;
+    });
+  });
+
   $$('.speed-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
       const spd = Number(btn.dataset.speed);
@@ -839,10 +1215,11 @@
 
   $('#rec-filter-cam').addEventListener('change', loadRecordings);
   $('#rec-filter-date').addEventListener('change', loadRecordings);
+  $('#rec-filter-label').addEventListener('change', loadRecordings);
   $('#btn-rec-refresh').addEventListener('click', loadRecordings);
 
   // ==========================================================================
-  // Cameras Management & Modal
+  // Cameras Management & Visual Motion Zone / Privacy Mask Editor
   // ==========================================================================
 
   async function loadProfiles() {
@@ -874,6 +1251,8 @@
     for (const cam of state.cameras) {
       const isRec = Boolean(cam.runtime?.recording);
       const isOnline = Boolean(cam.runtime?.online);
+      const hasZone = Boolean(cam.motionZone && cam.motionZone.w > 0.05);
+      const maskCount = Array.isArray(cam.privacyMasks) ? cam.privacyMasks.length : 0;
       const card = document.createElement('div');
       card.className = 'cam-card';
       card.innerHTML = `
@@ -889,23 +1268,25 @@
         </div>
         <div class="cam-card-meta">
           <span>Stream: <strong>${escHtml(formatHealthSummary(cam.runtime))}</strong></span>
-          <span>Segment: <strong>${cam.segmentMinutes} min</strong> • Motion: <strong>${cam.motionEnabled !== false ? 'On' : 'Off'}</strong></span>
-          <span>Retention: <strong>${cam.retentionDays ? `${cam.retentionDays} days` : `Global (${state.settings?.retentionDays || 14}d)`}</strong></span>
-          <span>Save Folder: <code>${escHtml(cam.saveSubdir || cam.name)}</code></span>
+          <span>Segment: <strong>${cam.segmentMinutes} min</strong> • Motion: <strong>${cam.motionEnabled !== false ? (hasZone ? 'Custom Zone' : 'Full Frame') : 'Off'}</strong></span>
+          <span>Privacy Masks: <strong>${maskCount}</strong> • Retention: <strong>${cam.retentionDays ? `${cam.retentionDays}d` : `Global (${state.settings?.retentionDays || 14}d)`}</strong></span>
           ${cam.runtime?.recordingError ? `<span style="color:#fca5a5;">Error: ${escHtml(cam.runtime.recordingError)}</span>` : ''}
         </div>
         <div class="cam-card-actions">
           <button class="btn btn-xs btn-primary" data-act="live">📹 Live / PTZ</button>
           <button class="btn btn-xs ${isRec ? 'btn-danger' : 'btn-accent'}" data-act="rec">${isRec ? '■ Stop REC' : '● Start REC'}</button>
           ${state.user?.role === 'admin' ? `
+            <button class="btn btn-xs btn-secondary" data-act="zones">🎯 Zones</button>
             <button class="btn btn-xs btn-secondary" data-act="edit">✏️ Edit</button>
-            <button class="btn btn-xs btn-ghost" data-act="del">🗑 Delete</button>
+            <button class="btn btn-xs btn-ghost" data-act="del">🗑</button>
           ` : ''}
         </div>
       `;
 
       card.querySelector('[data-act="live"]').addEventListener('click', () => openControlModal(cam.id));
       card.querySelector('[data-act="rec"]').addEventListener('click', () => toggleCameraRecord(cam.id));
+      const zoneBtn = card.querySelector('[data-act="zones"]');
+      if (zoneBtn) zoneBtn.addEventListener('click', () => openZoneModal(cam.id));
       const editBtn = card.querySelector('[data-act="edit"]');
       if (editBtn) editBtn.addEventListener('click', () => openCameraModal(cam.id));
       const delBtn = card.querySelector('[data-act="del"]');
@@ -921,6 +1302,134 @@
     }
   }
 
+  // Visual Motion Zone & Privacy Mask Canvas Editor
+  function openZoneModal(camId) {
+    const cam = state.cameras.find((c) => c.id === camId);
+    if (!cam) return;
+    state.zoneCamId = camId;
+    state.zoneMode = 'motion';
+    state.zoneDraftMotion = cam.motionZone ? { ...cam.motionZone } : null;
+    state.zoneDraftMasks = Array.isArray(cam.privacyMasks) ? cam.privacyMasks.map((m) => ({ ...m })) : [];
+
+    const img = $('#zone-snap-img');
+    img.src = `/api/cameras/${cam.id}/snapshot?t=${Date.now()}`;
+    img.onload = () => drawZoneCanvas();
+    $('#zone-mode-motion').className = 'btn btn-sm btn-accent';
+    $('#zone-mode-mask').className = 'btn btn-sm btn-secondary';
+    $('#zone-modal').classList.remove('hidden');
+    setTimeout(drawZoneCanvas, 200);
+  }
+
+  function closeZoneModal() {
+    state.zoneCamId = null;
+    $('#zone-modal').classList.add('hidden');
+  }
+
+  function drawZoneCanvas(previewBox = null) {
+    const canvas = $('#zone-canvas');
+    const rect = canvas.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    canvas.width = rect.width;
+    canvas.height = rect.height;
+    const ctx = canvas.getContext('2d');
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+    // Draw Privacy Masks (solid black)
+    for (const m of state.zoneDraftMasks) {
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.85)';
+      ctx.fillRect(m.x * canvas.width, m.y * canvas.height, m.w * canvas.width, m.h * canvas.height);
+      ctx.strokeStyle = '#ef4444';
+      ctx.lineWidth = 2;
+      ctx.strokeRect(m.x * canvas.width, m.y * canvas.height, m.w * canvas.width, m.h * canvas.height);
+    }
+
+    // Draw Motion Zone (green highlight)
+    if (state.zoneDraftMotion) {
+      const z = state.zoneDraftMotion;
+      ctx.fillStyle = 'rgba(34, 197, 94, 0.22)';
+      ctx.fillRect(z.x * canvas.width, z.y * canvas.height, z.w * canvas.width, z.h * canvas.height);
+      ctx.strokeStyle = '#22c55e';
+      ctx.lineWidth = 2.5;
+      ctx.strokeRect(z.x * canvas.width, z.y * canvas.height, z.w * canvas.width, z.h * canvas.height);
+    }
+
+    if (previewBox) {
+      ctx.strokeStyle = state.zoneMode === 'motion' ? '#4ade80' : '#f87171';
+      ctx.setLineDash([5, 5]);
+      ctx.lineWidth = 2;
+      ctx.strokeRect(previewBox.x * canvas.width, previewBox.y * canvas.height, previewBox.w * canvas.width, previewBox.h * canvas.height);
+    }
+  }
+
+  let zoneDragging = null;
+  const zoneCanvas = $('#zone-canvas');
+  const getNormPt = (e) => {
+    const r = zoneCanvas.getBoundingClientRect();
+    const clientX = e.touches ? e.touches[0].clientX : e.clientX;
+    const clientY = e.touches ? e.touches[0].clientY : e.clientY;
+    return {
+      x: Math.max(0, Math.min(1, (clientX - r.left) / r.width)),
+      y: Math.max(0, Math.min(1, (clientY - r.top) / r.height)),
+    };
+  };
+
+  zoneCanvas.addEventListener('mousedown', (e) => { zoneDragging = getNormPt(e); });
+  zoneCanvas.addEventListener('mousemove', (e) => {
+    if (!zoneDragging) return;
+    const p = getNormPt(e);
+    drawZoneCanvas({
+      x: Math.min(zoneDragging.x, p.x),
+      y: Math.min(zoneDragging.y, p.y),
+      w: Math.abs(p.x - zoneDragging.x),
+      h: Math.abs(p.y - zoneDragging.y),
+    });
+  });
+  zoneCanvas.addEventListener('mouseup', (e) => {
+    if (!zoneDragging) return;
+    const p = getNormPt(e);
+    const box = {
+      x: Math.min(zoneDragging.x, p.x),
+      y: Math.min(zoneDragging.y, p.y),
+      w: Math.abs(p.x - zoneDragging.x),
+      h: Math.abs(p.y - zoneDragging.y),
+    };
+    zoneDragging = null;
+    if (box.w > 0.02 && box.h > 0.02) {
+      if (state.zoneMode === 'motion') state.zoneDraftMotion = box;
+      else state.zoneDraftMasks.push(box);
+    }
+    drawZoneCanvas();
+  });
+
+  $('#zone-mode-motion').addEventListener('click', () => {
+    state.zoneMode = 'motion';
+    $('#zone-mode-motion').className = 'btn btn-sm btn-accent';
+    $('#zone-mode-mask').className = 'btn btn-sm btn-secondary';
+  });
+  $('#zone-mode-mask').addEventListener('click', () => {
+    state.zoneMode = 'mask';
+    $('#zone-mode-mask').className = 'btn btn-sm btn-danger';
+    $('#zone-mode-motion').className = 'btn btn-sm btn-secondary';
+  });
+  $('#zone-clear-motion').addEventListener('click', () => { state.zoneDraftMotion = null; drawZoneCanvas(); });
+  $('#zone-clear-masks').addEventListener('click', () => { state.zoneDraftMasks = []; drawZoneCanvas(); });
+  $('#btn-save-zones').addEventListener('click', async () => {
+    try {
+      await api(`/api/cameras/${state.zoneCamId}`, {
+        method: 'PUT',
+        body: {
+          motionZone: state.zoneDraftMotion,
+          privacyMasks: state.zoneDraftMasks,
+        },
+      });
+      toast('Motion zone & privacy masks saved! Stream restarting...');
+      closeZoneModal();
+      loadCameras();
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  });
+
   function updateBrandNotes() {
     const p = state.profiles.find((x) => x.id === $('#cam-brand').value);
     $('#cam-brand-notes').textContent = p ? p.notes : '';
@@ -934,6 +1443,13 @@
   $('#cam-rec-mode').addEventListener('change', (e) => {
     $('#cam-schedule-box').classList.toggle('hidden', e.target.value !== 'scheduled');
   });
+  $('#btn-open-zones').addEventListener('click', () => {
+    const id = $('#cam-id').value;
+    if (id) {
+      closeCameraModal();
+      openZoneModal(id);
+    }
+  });
 
   function openCameraModal(camId = null, prefill = null) {
     $('#camera-form').reset();
@@ -942,6 +1458,7 @@
     $('#cam-onvif-xaddr').value = '';
     $('#cam-onvif-ptz-url').value = '';
     $('#cam-onvif-profile-token').value = '';
+    $('#btn-open-zones').classList.toggle('hidden', !camId);
 
     const defSeg = state.settings?.defaultSegmentMinutes || 15;
     $('#cam-seg-minutes').value = String(defSeg);
@@ -1191,9 +1708,7 @@
             <button class="btn btn-xs btn-primary" data-act="add">+ Add &amp; Setup Recording</button>
           </div>
         `;
-        card.querySelector('[data-act="add"]').addEventListener('click', () => {
-          openCameraModal(null, dev);
-        });
+        card.querySelector('[data-act="add"]').addEventListener('click', () => openCameraModal(null, dev));
         results.appendChild(card);
       }
     } catch (err) {
@@ -1204,7 +1719,7 @@
   });
 
   // ==========================================================================
-  // Settings, Alerts, Directory Browser, Retention Cleanup & Users
+  // Settings, AI, Alerts, Directory Browser, Users & Audit Log
   // ==========================================================================
 
   async function loadSettings() {
@@ -1212,6 +1727,8 @@
       const res = await api('/api/settings');
       state.settings = res.settings;
       state.disk = res.disk;
+      state.webrtcAvailable = Boolean(res.webrtcAvailable);
+
       $('#set-app-name').value = res.settings.appName || 'LQUID8 Surveillance';
       $('#set-recordings-dir').value = res.settings.recordingsDir;
       $('#set-segment-minutes').value = String(res.settings.defaultSegmentMinutes);
@@ -1219,6 +1736,13 @@
       $('#set-max-storage').value = String(res.settings.maxStorageGb || 0);
       $('#set-transport').value = res.settings.defaultTransport || 'tcp';
       $('#set-auto-cleanup').checked = res.settings.autoCleanupEnabled !== false;
+      $('#set-webrtc-enabled').checked = res.settings.webrtcEnabled !== false;
+
+      const ai = res.settings.ai || {};
+      $('#ai-enabled').checked = Boolean(ai.enabled);
+      $('#ai-endpoint').value = ai.endpointUrl || '';
+      $('#ai-labels').value = (ai.alertLabels || []).join(', ');
+      $('#ai-confidence').value = String(ai.minConfidence || 0.45);
 
       const alerts = res.settings.alerts || {};
       $('#alert-motion-enabled').checked = Boolean(alerts.motionAlertsEnabled);
@@ -1244,6 +1768,10 @@
   $('#settings-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     try {
+      const labels = $('#ai-labels').value
+        .split(',')
+        .map((s) => s.trim().toLowerCase())
+        .filter(Boolean);
       const res = await api('/api/settings', {
         method: 'PUT',
         body: {
@@ -1254,6 +1782,13 @@
           maxStorageGb: Number($('#set-max-storage').value) || 0,
           defaultTransport: $('#set-transport').value,
           autoCleanupEnabled: $('#set-auto-cleanup').checked,
+          webrtcEnabled: $('#set-webrtc-enabled').checked,
+          ai: {
+            enabled: $('#ai-enabled').checked,
+            endpointUrl: $('#ai-endpoint').value.trim(),
+            minConfidence: Number($('#ai-confidence').value) || 0.45,
+            alertLabels: labels,
+          },
           alerts: {
             motionAlertsEnabled: $('#alert-motion-enabled').checked,
             offlineAlertsEnabled: $('#alert-offline-enabled').checked,
@@ -1267,13 +1802,26 @@
       });
       state.settings = res.settings;
       state.disk = res.disk;
+      state.webrtcAvailable = Boolean(res.webrtcAvailable);
       if (res.settings.appName) {
         $('#auth-brand-title').textContent = res.settings.appName;
         $('#topbar-app-name').textContent = res.settings.appName;
         document.title = res.settings.appName;
       }
       updateDiskWidgets();
-      toast('Settings & alert preferences saved!');
+      toast('Settings, AI & alert preferences saved!');
+    } catch (err) {
+      toast(err.message, 'err');
+    }
+  });
+
+  $('#btn-test-ai').addEventListener('click', async () => {
+    try {
+      const res = await api('/api/ai/test', {
+        method: 'POST',
+        body: { endpointUrl: $('#ai-endpoint').value.trim() },
+      });
+      toast(`AI server reachable (${res.result.origin}, HTTP ${res.result.status})`);
     } catch (err) {
       toast(err.message, 'err');
     }
@@ -1304,6 +1852,30 @@
       toast(err.message, 'err');
     }
   });
+
+  async function loadAuditLogs() {
+    try {
+      const res = await api('/api/audit');
+      const list = $('#audit-list');
+      list.innerHTML = '';
+      const logs = res.logs || [];
+      if (logs.length === 0) {
+        list.innerHTML = `<span class="muted small-text">No activity logged yet.</span>`;
+        return;
+      }
+      for (const l of logs.slice(0, 60)) {
+        const row = document.createElement('div');
+        row.className = 'audit-row';
+        row.innerHTML = `
+          <div><strong>${escHtml(l.user)}</strong> • <code>${escHtml(l.action)}</code> ${escHtml(l.detail)}</div>
+          <span class="muted">${new Date(l.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
+        `;
+        list.appendChild(row);
+      }
+    } catch {}
+  }
+
+  $('#btn-audit-refresh').addEventListener('click', loadAuditLogs);
 
   async function browseDir(targetPath) {
     try {
@@ -1388,7 +1960,7 @@
         const row = document.createElement('div');
         row.className = 'user-row';
         row.innerHTML = `
-          <div><strong>${escHtml(u.username)}</strong> <span class="pill">${u.role}</span></div>
+          <div><strong>${escHtml(u.username)}</strong> <span class="pill">${u.role}</span> ${u.totpEnabled ? '<span class="pill pill-ok">2FA</span>' : ''}</div>
           ${u.id !== state.user.id ? `<button class="btn btn-xs btn-danger">Remove</button>` : `<span class="muted small-text">You</span>`}
         `;
         const btn = row.querySelector('button');
@@ -1428,6 +2000,8 @@
     switchTab,
     openCameraModal,
     closeCameraModal,
+    openZoneModal,
+    closeZoneModal,
     closeControlModal,
     closeDirModal,
   };

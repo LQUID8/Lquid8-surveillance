@@ -940,6 +940,117 @@ input:focus, select:focus { border-color: var(--primary); }
 .toast.ok { border-left: 4px solid var(--accent); }
 .toast.err { border-left: 4px solid var(--danger); }
 
+/* Kiosk Wall Mode, Clip Trimmer, Zones Canvas, AI Tags & Audit Log */
+body.kiosk-mode .topbar,
+body.kiosk-mode .sidebar,
+body.kiosk-mode .panel-header,
+body.kiosk-mode .mobile-nav {
+  display: none !important;
+}
+body.kiosk-mode .main-content {
+  padding: 6px;
+}
+.kiosk-bar {
+  position: fixed;
+  top: 10px;
+  right: 14px;
+  z-index: 150;
+  background: rgba(18, 26, 39, 0.9);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 6px 12px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 12px;
+  opacity: 0.3;
+  transition: opacity 0.2s;
+}
+.kiosk-bar:hover { opacity: 1; }
+
+.cam-tile[draggable="true"] { cursor: grab; }
+.cam-tile.drag-over { outline: 2px dashed var(--primary); }
+
+.trim-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 14px;
+  background: var(--surface);
+  border-top: 1px solid var(--border);
+}
+.trim-field {
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 4px;
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+.trim-field input {
+  width: 68px;
+  padding: 4px 6px;
+  font-size: 12px;
+}
+
+.ai-tag {
+  display: inline-block;
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(249, 115, 22, 0.2);
+  color: #fdba74;
+  margin-right: 3px;
+}
+
+.zone-canvas-wrap {
+  position: relative;
+  width: 100%;
+  background: #000;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  overflow: hidden;
+  user-select: none;
+}
+.zone-canvas-wrap img {
+  width: 100%;
+  display: block;
+}
+.zone-canvas-wrap canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  cursor: crosshair;
+}
+
+.sub-card {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 12px;
+}
+
+.audit-list {
+  max-height: 220px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.audit-row {
+  background: var(--surface-2);
+  padding: 6px 10px;
+  border-radius: 6px;
+  font-size: 11px;
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+}
+
 @media (max-width: 960px) {
   .playback-layout,
   .settings-grid,

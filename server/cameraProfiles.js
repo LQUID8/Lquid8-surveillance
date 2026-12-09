@@ -50,7 +50,7 @@ const CAMERA_PROFILES = [
     defaultOnvifPort: 2020,
     mainTemplate: 'rtsp://{auth}{ip}:{port}/stream1',
     subTemplate: 'rtsp://{auth}{ip}:{port}/stream2',
-    notes: 'Create a Camera Account in Tapo App -> Advanced Settings -> Camera Account.',
+    notes: 'Create a Camera Account in Tapo App -> Advanced Settings -> Camera Account. ONVIF port is 2020.',
   },
   {
     id: 'vigi',

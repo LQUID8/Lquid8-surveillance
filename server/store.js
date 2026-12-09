@@ -58,6 +58,7 @@ const PATHS = {
   cameras: path.join(CONFIG_DIR, 'cameras.json'),
   meta: path.join(CONFIG_DIR, 'recordings-meta.json'),
   events: path.join(CONFIG_DIR, 'events.json'),
+  audit: path.join(CONFIG_DIR, 'audit.json'),
 };
 
 function initStore() {
@@ -82,6 +83,16 @@ function defaultAlertsConfig() {
   };
 }
 
+function defaultAiConfig() {
+  return {
+    enabled: false,
+    endpointUrl: '',
+    apiKey: '',
+    minConfidence: 0.45,
+    alertLabels: ['person', 'car', 'truck', 'motorcycle', 'dog', 'cat'],
+  };
+}
+
 function getSettings() {
   const existing = readJson(PATHS.settings, null);
   if (existing && existing.jwtSecret) {
@@ -95,6 +106,8 @@ function getSettings() {
       defaultTransport: existing.defaultTransport === 'udp' ? 'udp' : 'tcp',
       appName: (!existing.appName || existing.appName === 'QVR Surveillance') ? 'LQUID8 Surveillance' : existing.appName,
       alerts: { ...defaultAlertsConfig(), ...(existing.alerts || {}) },
+      ai: { ...defaultAiConfig(), ...(existing.ai || {}) },
+      webrtcEnabled: existing.webrtcEnabled !== false,
       jwtSecret: existing.jwtSecret,
     };
   }
@@ -108,6 +121,8 @@ function getSettings() {
     defaultTransport: 'tcp',
     appName: 'LQUID8 Surveillance',
     alerts: defaultAlertsConfig(),
+    ai: defaultAiConfig(),
+    webrtcEnabled: true,
     jwtSecret: crypto.randomBytes(48).toString('hex'),
   };
   writeJsonAtomic(PATHS.settings, initial);
@@ -143,6 +158,21 @@ function updateSettings(patch) {
       }
     : current.alerts;
 
+  const nextAi = patch.ai
+    ? {
+        ...current.ai,
+        enabled: patch.ai.enabled !== undefined ? Boolean(patch.ai.enabled) : current.ai.enabled,
+        endpointUrl: patch.ai.endpointUrl !== undefined ? String(patch.ai.endpointUrl).trim() : current.ai.endpointUrl,
+        apiKey: patch.ai.apiKey !== undefined ? String(patch.ai.apiKey).trim() : current.ai.apiKey,
+        minConfidence: patch.ai.minConfidence !== undefined
+          ? Math.max(0.1, Math.min(0.95, Number(patch.ai.minConfidence) || 0.45))
+          : current.ai.minConfidence,
+        alertLabels: Array.isArray(patch.ai.alertLabels)
+          ? patch.ai.alertLabels.map((l) => String(l).trim().toLowerCase()).filter(Boolean)
+          : current.ai.alertLabels,
+      }
+    : current.ai;
+
   const next = {
     ...current,
     recordingsDir: patch.recordingsDir ? path.resolve(String(patch.recordingsDir).trim()) : current.recordingsDir,
@@ -164,6 +194,8 @@ function updateSettings(patch) {
     defaultTransport: patch.defaultTransport === 'udp' ? 'udp' : (patch.defaultTransport === 'tcp' ? 'tcp' : current.defaultTransport),
     appName: patch.appName ? String(patch.appName).trim().slice(0, 48) : current.appName,
     alerts: nextAlerts,
+    ai: nextAi,
+    webrtcEnabled: patch.webrtcEnabled !== undefined ? Boolean(patch.webrtcEnabled) : current.webrtcEnabled,
     jwtSecret: current.jwtSecret,
   };
   ensureDir(next.recordingsDir);
@@ -214,7 +246,6 @@ function getEvents() {
 function addEvent(event) {
   const events = getEvents();
   events.unshift(event);
-  // Keep latest 2000 events in index
   if (events.length > 2000) events.length = 2000;
   writeJsonAtomic(PATHS.events, events);
   return event;
@@ -222,6 +253,24 @@ function addEvent(event) {
 
 function saveEvents(events) {
   writeJsonAtomic(PATHS.events, events);
+}
+
+function getAuditLogs() {
+  return readJson(PATHS.audit, []);
+}
+
+function addAuditLog({ user = 'system', action, detail = '', ip = '' }) {
+  const logs = getAuditLogs();
+  logs.unshift({
+    id: crypto.randomUUID ? crypto.randomUUID() : String(Date.now()),
+    timestamp: new Date().toISOString(),
+    user,
+    action,
+    detail,
+    ip,
+  });
+  if (logs.length > 1000) logs.length = 1000;
+  writeJsonAtomic(PATHS.audit, logs);
 }
 
 module.exports = {
@@ -247,4 +296,6 @@ module.exports = {
   getEvents,
   addEvent,
   saveEvents,
+  getAuditLogs,
+  addAuditLog,
 };
